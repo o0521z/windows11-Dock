@@ -93,13 +93,13 @@ impl DCompRenderer {
 
             let widget_primary_fmt = dwrite_factory
                 .CreateTextFormat(
-                    w!("Segoe UI"),
+                    w!("Microsoft YaHei UI"),
                     None,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     12.5,
-                    w!("en-US"),
+                    w!("zh-CN"),
                 )
                 .map_err(|e| RenderError::Init(format!("CreateTextFormat primary: {e}")))?;
             let _ = widget_primary_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -107,13 +107,13 @@ impl DCompRenderer {
 
             let widget_secondary_fmt = dwrite_factory
                 .CreateTextFormat(
-                    w!("Segoe UI"),
+                    w!("Microsoft YaHei UI"),
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     10.0,
-                    w!("en-US"),
+                    w!("zh-CN"),
                 )
                 .map_err(|e| RenderError::Init(format!("CreateTextFormat secondary: {e}")))?;
             let _ = widget_secondary_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -121,13 +121,13 @@ impl DCompRenderer {
 
             let tooltip_text_format = dwrite_factory
                 .CreateTextFormat(
-                    w!("Segoe UI"),
+                    w!("Microsoft YaHei UI"),
                     None,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     12.0,
-                    w!("en-US"),
+                    w!("zh-CN"),
                 )
                 .map_err(|e| RenderError::Init(format!("CreateTextFormat tooltip: {e}")))?;
             let _ = tooltip_text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -367,6 +367,28 @@ impl DockRenderer for DCompRenderer {
                 .CreateSolidColorBrush(&rgba(widget_hover_rgba), None)
                 .map_err(|e| RenderError::Present(format!("widget hover brush: {e}")))?;
 
+            let search_pill_rgba = if appearance.theme.is_dark() {
+                [1.0, 1.0, 1.0, 0.10]
+            } else {
+                [0.0, 0.0, 0.0, 0.06]
+            };
+            let search_pill_brush = ctx
+                .CreateSolidColorBrush(&rgba(search_pill_rgba), None)
+                .map_err(|e| RenderError::Present(format!("search pill brush: {e}")))?;
+            // Windows 11 4-pane blue Start logo brushes
+            let win_tl_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.30, 0.76, 1.00, 1.0]), None)
+                .map_err(|e| RenderError::Present(format!("win tl brush: {e}")))?;
+            let win_tr_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.17, 0.66, 0.97, 1.0]), None)
+                .map_err(|e| RenderError::Present(format!("win tr brush: {e}")))?;
+            let win_bl_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.11, 0.56, 0.92, 1.0]), None)
+                .map_err(|e| RenderError::Present(format!("win bl brush: {e}")))?;
+            let win_br_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.00, 0.47, 0.83, 1.0]), None)
+                .map_err(|e| RenderError::Present(format!("win br brush: {e}")))?;
+
             ctx.BeginDraw();
 
             ctx.Clear(Some(&D2D1_COLOR_F {
@@ -498,7 +520,8 @@ impl DockRenderer for DCompRenderer {
 
             // 3. Draw Left & Right zone widgets with hover pill highlight and crisp 1- or 2-line DirectWrite typography.
             for (w_idx, w) in layout.widgets.iter().enumerate() {
-                if extras.hovered_widget == Some(w_idx) {
+                let is_hovered = extras.hovered_widget == Some(w_idx);
+                if is_hovered && w.model.widget_id != "search" {
                     let hover_pill = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: w.left - 3.0,
@@ -512,6 +535,95 @@ impl DockRenderer for DCompRenderer {
                     ctx.FillRoundedRectangle(&hover_pill, &widget_hover_brush);
                     ctx.DrawRoundedRectangle(&hover_pill, &border_brush, 0.8, None);
                 }
+                if w.model.widget_id == "start" {
+                    // Draw crisp Windows 11 4-pane blue Start logo centered in the slot.
+                    let cx = w.left + w.width * 0.5;
+                    let cy = w.top + w.height * 0.5;
+                    let pane = 10.5;
+                    let gap = 2.0;
+                    let half_gap = gap * 0.5;
+                    let r = 1.6;
+                    let panes = [
+                        (cx - half_gap - pane, cy - half_gap - pane, &win_tl_brush),
+                        (cx + half_gap, cy - half_gap - pane, &win_tr_brush),
+                        (cx - half_gap - pane, cy + half_gap, &win_bl_brush),
+                        (cx + half_gap, cy + half_gap, &win_br_brush),
+                    ];
+                    for (px, py, brush) in panes {
+                        let rect = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: px,
+                                top: py,
+                                right: px + pane,
+                                bottom: py + pane,
+                            },
+                            radiusX: r,
+                            radiusY: r,
+                        };
+                        ctx.FillRoundedRectangle(&rect, brush);
+                    }
+                    continue;
+                }
+
+                if w.model.widget_id == "search" {
+                    // Draw Windows 11 rounded Search capsule (`🔍 搜索`).
+                    let pill_h = 30.0_f32.min(w.height - 8.0);
+                    let pill_top = w.top + (w.height - pill_h) * 0.5;
+                    let pill_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w.left + 2.0,
+                            top: pill_top,
+                            right: w.left + w.width - 2.0,
+                            bottom: pill_top + pill_h,
+                        },
+                        radiusX: pill_h * 0.5,
+                        radiusY: pill_h * 0.5,
+                    };
+                    ctx.FillRoundedRectangle(
+                        &pill_rect,
+                        if is_hovered {
+                            &widget_hover_brush
+                        } else {
+                            &search_pill_brush
+                        },
+                    );
+                    ctx.DrawRoundedRectangle(&pill_rect, &border_brush, 0.9, None);
+
+                    // Vector magnifying glass icon
+                    let gx = w.left + 20.0;
+                    let gy = pill_top + pill_h * 0.5 - 1.0;
+                    let lens = D2D1_ELLIPSE {
+                        point: windows_numerics::Vector2::new(gx, gy),
+                        radiusX: 5.2,
+                        radiusY: 5.2,
+                    };
+                    ctx.DrawEllipse(&lens, &text_brush, 1.6, None);
+                    ctx.DrawLine(
+                        windows_numerics::Vector2::new(gx + 3.8, gy + 3.8),
+                        windows_numerics::Vector2::new(gx + 7.8, gy + 7.8),
+                        &text_brush,
+                        1.7,
+                        None,
+                    );
+
+                    let text_rect = D2D_RECT_F {
+                        left: w.left + 30.0,
+                        top: pill_top,
+                        right: w.left + w.width - 8.0,
+                        bottom: pill_top + pill_h,
+                    };
+                    let utf16: Vec<u16> = w.model.primary_text.encode_utf16().collect();
+                    ctx.DrawText(
+                        &utf16,
+                        &self.widget_primary_fmt,
+                        &text_rect,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    continue;
+                }
+
                 if let Some(sub) = &w.model.secondary_text {
                     let top_rect = D2D_RECT_F {
                         left: w.left,
@@ -573,11 +685,13 @@ impl DockRenderer for DCompRenderer {
                 } else if let Some(w_idx) = extras.hovered_widget {
                     layout.widgets.get(w_idx).map(|w| {
                         let label = match w.model.widget_id.as_str() {
-                            "sysmon" => "Task Manager",
-                            "media" => "Play / Pause Media",
-                            "volume" => "Scroll Volume · Click Mute",
-                            "tray" => "Hidden Tray Icons",
-                            "clock" => "Calendar & Notifications",
+                            "start" => "开始",
+                            "search" => "搜索",
+                            "sysmon" => "任务管理器",
+                            "media" => "播放 / 暂停",
+                            "volume" => "滚轮调音量 · 点击静音",
+                            "tray" => "隐藏的图标",
+                            "clock" => "日历与通知",
                             other => other,
                         };
                         (w.left + w.width * 0.5, w.top, label.to_string())
@@ -587,7 +701,12 @@ impl DockRenderer for DCompRenderer {
                 };
 
                 if let Some((anchor_cx, anchor_top, label)) = tooltip_target {
-                    let label_w = (label.chars().count() as f32 * 7.0 + 24.0).clamp(72.0, 210.0);
+                    let est_w: f32 = label
+                        .chars()
+                        .map(|c| if c.is_ascii() { 7.2 } else { 13.0 })
+                        .sum::<f32>()
+                        + 24.0;
+                    let label_w = est_w.clamp(52.0, 220.0);
                     let label_h = 24.0;
                     let tip_rect = D2D_RECT_F {
                         left: anchor_cx - label_w * 0.5,

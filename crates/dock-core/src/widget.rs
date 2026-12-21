@@ -56,6 +56,8 @@ pub struct WidgetRenderModel {
 pub enum WidgetAction {
     None,
     TogglePopup { widget_id: String },
+    OpenStartMenu,
+    OpenWindowsSearch,
     ToggleTrayOverflow,
     OpenNotificationCenter,
     MediaPlayPause,

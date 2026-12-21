@@ -65,6 +65,7 @@ pub enum ContextMenuAction {
     OpenOrFocus,
     TogglePin,
     CloseAllWindows,
+    ToggleOnlyMinimized,
     CycleTheme,
     ToggleSeparateBlocks,
     ToggleAutoHide,
@@ -353,6 +354,11 @@ impl DockState {
             {
                 existing.windows.push(win);
             } else {
+                // When `only_show_minimized` is enabled, unpinned apps appear on the dock
+                // only while minimized so active desktop windows keep the dock ultra-clean.
+                if self.config.dock.only_show_minimized && !win.is_minimized {
+                    continue;
+                }
                 let display_name = if win.title.is_empty() {
                     exe_key.clone()
                 } else {
@@ -409,9 +415,38 @@ fn file_stem(path: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_config_with_pins(only_show_minimized: bool) -> DockConfig {
+        let mut cfg = DockConfig::default();
+        cfg.dock.only_show_minimized = only_show_minimized;
+        cfg.pinned_apps = vec![
+            PinnedAppConfig {
+                id: "explorer".into(),
+                name: "File Explorer".into(),
+                executable: r"C:\Windows\explorer.exe".into(),
+                args: Vec::new(),
+                custom_icon: None,
+            },
+            PinnedAppConfig {
+                id: "terminal".into(),
+                name: "Windows Terminal".into(),
+                executable: "wt.exe".into(),
+                args: Vec::new(),
+                custom_icon: None,
+            },
+            PinnedAppConfig {
+                id: "edge".into(),
+                name: "Microsoft Edge".into(),
+                executable: "msedge.exe".into(),
+                args: Vec::new(),
+                custom_icon: None,
+            },
+        ];
+        cfg
+    }
+
     #[test]
     fn merges_running_windows_into_pinned_and_appends_unpinned() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         state.apply(DockEvent::WindowsSynced(vec![
             WindowInfo {
                 hwnd: 101,
@@ -454,8 +489,34 @@ mod tests {
     }
 
     #[test]
-    fn reorder_pinned_updates_items_and_config() {
+    fn only_show_minimized_hides_active_unpinned_windows_and_shows_minimized() {
         let mut state = DockState::new(DockConfig::default());
+        assert!(state.config.dock.only_show_minimized);
+        state.apply(DockEvent::WindowsSynced(vec![
+            WindowInfo {
+                hwnd: 1,
+                process_id: 10,
+                title: "Active Browser".into(),
+                executable_path: r"C:\Apps\chrome.exe".into(),
+                is_foreground: true,
+                is_minimized: false,
+            },
+            WindowInfo {
+                hwnd: 2,
+                process_id: 20,
+                title: "Minimized Editor".into(),
+                executable_path: r"C:\Apps\Code.exe".into(),
+                is_foreground: false,
+                is_minimized: true,
+            },
+        ]));
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].id, "dyn:code.exe");
+    }
+
+    #[test]
+    fn reorder_pinned_updates_items_and_config() {
+        let mut state = DockState::new(test_config_with_pins(false));
         assert!(state.apply(DockEvent::ReorderPinned { from: 0, to: 2 }));
         assert_eq!(state.items[2].id, "explorer");
         assert_eq!(state.config.pinned_apps[2].id, "explorer");
@@ -463,7 +524,7 @@ mod tests {
 
     #[test]
     fn pin_dropped_shortcut_adds_pinned_item() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         let changed = state.apply(DockEvent::PinDroppedFile {
             path: r"C:\Users\Public\Desktop\Spotify.lnk".into(),
         });
@@ -474,7 +535,7 @@ mod tests {
 
     #[test]
     fn drag_activates_after_threshold_and_clears_preview() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         state.apply(DockEvent::PointerDown {
             item_index: 0,
             x: 100.0,
@@ -489,7 +550,7 @@ mod tests {
 
     #[test]
     fn hover_over_running_item_populates_dwm_preview_state() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         state.apply(DockEvent::WindowsSynced(vec![WindowInfo {
             hwnd: 777,
             process_id: 42,
@@ -510,7 +571,7 @@ mod tests {
 
     #[test]
     fn pointer_left_clears_all_hover_preview_and_drag_state() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         state.apply(DockEvent::WindowsSynced(vec![WindowInfo {
             hwnd: 777,
             process_id: 42,
@@ -539,7 +600,7 @@ mod tests {
 
     #[test]
     fn pin_and_unpin_running_apps_keep_pinned_prefix_aligned_with_config() {
-        let mut state = DockState::new(DockConfig::default());
+        let mut state = DockState::new(test_config_with_pins(false));
         state.apply(DockEvent::WindowsSynced(vec![
             WindowInfo {
                 hwnd: 1,

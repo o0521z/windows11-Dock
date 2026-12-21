@@ -267,7 +267,8 @@ impl MagnificationEngine {
             self.visibility_slide.value * (dock_height + dock_cfg.bottom_margin + 24.0);
         let dock_left = (surface_width - dock_width) * 0.5;
         let dock_top = surface_height - dock_cfg.bottom_margin - dock_height + slide_offset;
-        let icon_baseline_bottom = dock_top + dock_height - dock_cfg.padding_y;
+        // Reserve 2.5px above the bottom padding so magnified icons never overlap the running dot.
+        let icon_baseline_bottom = dock_top + dock_height - dock_cfg.padding_y - 2.5;
 
         let mut cursor_x = dock_left + dock_cfg.padding_x;
         let mut widgets = Vec::with_capacity(left_widgets.len() + right_widgets.len());

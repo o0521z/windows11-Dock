@@ -24,7 +24,8 @@ impl DockBackdropWindow {
             use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
             use windows::Win32::Graphics::Dwm::{
                 DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-                DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             };
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::Controls::MARGINS;
@@ -100,6 +101,16 @@ impl DockBackdropWindow {
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &corner as *const _ as *const c_void,
                 std::mem::size_of_val(&corner) as u32,
+            );
+
+            // Suppress DWM's default 1px border on the backdrop layer so it never double-strokes
+            // against Direct2D's glass highlight border.
+            let no_border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
             );
 
             let backdrop = DWMSBT_TRANSIENTWINDOW;

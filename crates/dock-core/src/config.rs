@@ -82,6 +82,7 @@ pub struct DockSettings {
     pub multi_monitor_mode: MultiMonitorMode,
     pub hide_native_taskbar: bool,
     pub reserve_work_area: bool,
+    pub only_show_minimized: bool,
     pub auto_hide: bool,
     pub hide_on_fullscreen: bool,
     pub start_with_windows: bool,
@@ -99,15 +100,16 @@ impl Default for DockSettings {
             position: DockPosition::Bottom,
             multi_monitor_mode: MultiMonitorMode::FollowCursor,
             hide_native_taskbar: true,
-            reserve_work_area: true,
+            reserve_work_area: false,
+            only_show_minimized: true,
             auto_hide: false,
             hide_on_fullscreen: true,
             start_with_windows: false,
-            icon_size: 48.0,
+            icon_size: 44.0,
             icon_spacing: 10.0,
             padding_x: 14.0,
-            padding_y: 8.0,
-            bottom_margin: 10.0,
+            padding_y: 9.0,
+            bottom_margin: 8.0,
             corner_radius: 18.0,
         }
     }
@@ -127,7 +129,7 @@ impl Default for MagnificationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_scale: 1.65,
+            max_scale: 1.55,
             sigma: 88.0,
             spring_stiffness: 280.0,
             spring_damping: 26.0,
@@ -180,6 +182,8 @@ pub struct WidgetsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockConfig {
+    #[serde(default)]
+    pub schema_version: u32,
     pub dock: DockSettings,
     pub magnification: MagnificationConfig,
     pub appearance: AppearanceConfig,
@@ -187,38 +191,21 @@ pub struct DockConfig {
     pub widgets: WidgetsConfig,
 }
 
+impl DockConfig {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+}
+
 impl Default for DockConfig {
     fn default() -> Self {
         Self {
+            schema_version: Self::CURRENT_SCHEMA_VERSION,
             dock: DockSettings::default(),
             magnification: MagnificationConfig::default(),
             appearance: AppearanceConfig::default(),
-            pinned_apps: vec![
-                PinnedAppConfig {
-                    id: "explorer".into(),
-                    name: "File Explorer".into(),
-                    executable: r"C:\Windows\explorer.exe".into(),
-                    args: Vec::new(),
-                    custom_icon: None,
-                },
-                PinnedAppConfig {
-                    id: "terminal".into(),
-                    name: "Windows Terminal".into(),
-                    executable: "wt.exe".into(),
-                    args: Vec::new(),
-                    custom_icon: None,
-                },
-                PinnedAppConfig {
-                    id: "edge".into(),
-                    name: "Microsoft Edge".into(),
-                    executable: "msedge.exe".into(),
-                    args: Vec::new(),
-                    custom_icon: None,
-                },
-            ],
+            pinned_apps: Vec::new(),
             widgets: WidgetsConfig {
-                left: vec!["sysmon".into()],
-                right: vec!["media".into(), "volume".into(), "tray".into(), "clock".into()],
+                left: vec!["start".into(), "search".into()],
+                right: vec!["tray".into()],
             },
         }
     }
@@ -227,7 +214,25 @@ impl Default for DockConfig {
 impl DockConfig {
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&content)?;
+        let mut cfg: Self = toml::from_str(&content)?;
+        if cfg.schema_version < Self::CURRENT_SCHEMA_VERSION {
+            // Migrate legacy v1.0.0/v1.0.1 configs smoothly to the v1.0.2 minimal layout.
+            cfg.schema_version = Self::CURRENT_SCHEMA_VERSION;
+            cfg.dock.reserve_work_area = false;
+            cfg.dock.only_show_minimized = true;
+            cfg.widgets.left = vec!["start".into(), "search".into()];
+            cfg.widgets.right = vec!["tray".into()];
+            // Remove legacy hardcoded defaults that may not exist on the machine.
+            let legacy_ids = ["explorer", "terminal", "edge"];
+            if cfg
+                .pinned_apps
+                .iter()
+                .all(|p| legacy_ids.contains(&p.id.as_str()))
+            {
+                cfg.pinned_apps.clear();
+            }
+            let _ = cfg.save_to_path(path);
+        }
         Ok(cfg)
     }
 
@@ -256,10 +261,39 @@ mod tests {
         let cfg = DockConfig::default();
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: DockConfig = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(parsed.schema_version, DockConfig::CURRENT_SCHEMA_VERSION);
         assert_eq!(parsed.dock.position, DockPosition::Bottom);
-        assert_eq!(parsed.pinned_apps.len(), 3);
-        assert_eq!(parsed.widgets.left, vec!["sysmon"]);
-        assert_eq!(parsed.widgets.right, vec!["media", "volume", "tray", "clock"]);
+        assert!(parsed.dock.only_show_minimized);
+        assert!(!parsed.dock.reserve_work_area);
+        assert!(parsed.pinned_apps.is_empty());
+        assert_eq!(parsed.widgets.left, vec!["start", "search"]);
+        assert_eq!(parsed.widgets.right, vec!["tray"]);
+    }
+
+    #[test]
+    fn migrates_unversioned_config_once_and_keeps_manual_pins() {
+        let path = std::env::temp_dir().join(format!("dock-{}-migration.toml", std::process::id()));
+        fs::write(&path, r#"
+            [dock]
+            reserve_work_area = true
+            [widgets]
+            left = ["sysmon"]
+            right = ["clock"]
+            [[pinned_apps]]
+            id = "pin:editor"
+            name = "Editor"
+            executable = "editor.exe"
+        "#).unwrap();
+        let mut cfg = DockConfig::load_from_path(&path).unwrap();
+        assert!(!cfg.dock.reserve_work_area);
+        assert_eq!(cfg.widgets.left, ["start", "search"]);
+        assert_eq!(cfg.widgets.right, ["tray"]);
+        assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
+        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 2"));
+        cfg.dock.reserve_work_area = true;
+        cfg.save_to_path(&path).unwrap();
+        assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);
+        fs::remove_file(path).unwrap();
     }
 }
 

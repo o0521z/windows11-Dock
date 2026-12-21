@@ -272,10 +272,78 @@ fn send_win_chord(key_vk: u16) {
     }
 }
 
+/// Triggers Windows 11 Start Menu (`VK_LWIN`).
+pub fn open_start_menu() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
+        };
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LWIN,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LWIN,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Helper that momentarily reveals `Shell_TrayWnd` (if hidden) while firing a Windows Shell chord.
+#[cfg(windows)]
+fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
+    use std::time::Duration;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
+    };
+
+    unsafe {
+        let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+        let was_hidden = primary_tray
+            .map(|h| !IsWindowVisible(h).as_bool())
+            .unwrap_or(false);
+
+        if let Some(tray_hwnd) = primary_tray {
+            if was_hidden {
+                let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+            }
+        }
+        send_win_chord(key_vk);
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        if let Some(tray_hwnd) = primary_tray {
+            if was_hidden {
+                let _ = ShowWindow(tray_hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Opens Windows 11 Search (`Win + S`).
+pub fn open_windows_search() {
+    #[cfg(windows)]
+    send_shell_chord_with_tray_wake(b'S' as u16, 110);
+}
+
 /// Opens Windows 11 Calendar & Notification Center (`Win + N`).
 pub fn open_notification_center() {
     #[cfg(windows)]
-    send_win_chord(b'N' as u16);
+    send_shell_chord_with_tray_wake(b'N' as u16, 110);
 }
 
 /// Toggles Windows 11's native Hidden System Tray Icons overflow flyout
@@ -353,7 +421,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                         let w = (rc.right - rc.left).max(120);
                         let h = (rc.bottom - rc.top).max(80);
                         let left = (anchor_screen_x - w / 2).max(8);
-                        let top = (anchor_screen_y - h - 14).max(8);
+                        let top = (anchor_screen_y - h - 26).max(8);
                         let _ = SetWindowPos(
                             overflow,
                             Some(HWND_TOPMOST),

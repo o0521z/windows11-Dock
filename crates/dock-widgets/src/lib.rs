@@ -4,6 +4,8 @@
 
 pub mod clock;
 pub mod media;
+pub mod search;
+pub mod start;
 pub mod sysmon;
 pub mod tray;
 pub mod volume;
@@ -12,18 +14,22 @@ use dock_core::Widget;
 
 pub use clock::ClockWidget;
 pub use media::MediaWidget;
+pub use search::SearchWidget;
+pub use start::StartWidget;
 pub use sysmon::SystemMonitorWidget;
 pub use tray::TrayWidget;
 pub use volume::VolumeWidget;
 
-/// Creates a widget instance by config ID (e.g. `"clock"`, `"sysmon"`, `"media"`, `"volume"`, `"tray"`).
+/// Creates a widget instance by config ID (`"start"`, `"search"`, `"tray"`, `"clock"`, `"sysmon"`, `"media"`, `"volume"`).
 pub fn create_widget(id: &str) -> Option<Box<dyn Widget>> {
     match id {
+        "start" => Some(Box::new(StartWidget)),
+        "search" => Some(Box::new(SearchWidget)),
+        "tray" => Some(Box::new(TrayWidget)),
         "clock" => Some(Box::new(ClockWidget::default())),
         "sysmon" => Some(Box::new(SystemMonitorWidget::default())),
         "media" => Some(Box::new(MediaWidget::default())),
         "volume" => Some(Box::new(VolumeWidget::default())),
-        "tray" => Some(Box::new(TrayWidget)),
         _ => None,
     }
 }
@@ -92,6 +98,12 @@ mod tests {
 
         let mut tray = create_widget("tray").expect("tray exists");
         assert_eq!(tray.on_click(), WidgetAction::ToggleTrayOverflow);
+
+        let mut start = create_widget("start").expect("start exists");
+        assert_eq!(start.on_click(), WidgetAction::OpenStartMenu);
+
+        let mut search = create_widget("search").expect("search exists");
+        assert_eq!(search.on_click(), WidgetAction::OpenWindowsSearch);
     }
 }
 

@@ -1,10 +1,11 @@
-//! Native Windows right-click context menu for dock icons and full dock settings.
+//! Native Windows right-click context menu for dock icons and full dock settings (Chinese UI).
 
 use dock_core::ContextMenuAction;
 
 /// State flags used to render checked toggles in the dock's native right-click menu.
 #[derive(Debug, Clone, Copy)]
 pub struct DockMenuFlags {
+    pub only_show_minimized: bool,
     pub separate_blocks: bool,
     pub auto_hide: bool,
     pub hide_native_taskbar: bool,
@@ -37,6 +38,7 @@ pub fn show_dock_context_menu(
         const CMD_OPEN: usize = 1001;
         const CMD_TOGGLE_PIN: usize = 1002;
         const CMD_CLOSE_ALL: usize = 1003;
+        const CMD_TOGGLE_MINIMIZED_ONLY: usize = 2000;
         const CMD_CYCLE_THEME: usize = 2001;
         const CMD_TOGGLE_BLOCKS: usize = 2002;
         const CMD_TOGGLE_AUTOHIDE: usize = 2003;
@@ -53,9 +55,9 @@ pub fn show_dock_context_menu(
                 MF_STRING,
                 CMD_OPEN,
                 if is_running {
-                    w!("Focus Window")
+                    w!("还原 / 聚焦窗口")
                 } else {
-                    w!("Open App")
+                    w!("打开应用")
                 },
             );
             let _ = AppendMenuW(
@@ -63,47 +65,53 @@ pub fn show_dock_context_menu(
                 MF_STRING,
                 CMD_TOGGLE_PIN,
                 if is_pinned {
-                    w!("Unpin from Dock")
+                    w!("从 Dock 取消固定")
                 } else {
-                    w!("Pin to Dock")
+                    w!("固定到 Dock")
                 },
             );
             if is_running {
-                let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ALL, w!("Close Window(s)"));
+                let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ALL, w!("关闭窗口"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
 
         let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
 
-        let _ = AppendMenuW(menu, MF_STRING, CMD_CYCLE_THEME, w!("Switch Theme Preset"));
+        let _ = AppendMenuW(
+            menu,
+            check(flags.only_show_minimized),
+            CMD_TOGGLE_MINIMIZED_ONLY,
+            w!("仅显示最小化应用"),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CYCLE_THEME, w!("切换玻璃主题"));
         let _ = AppendMenuW(
             menu,
             check(flags.separate_blocks),
             CMD_TOGGLE_BLOCKS,
-            w!("Separate Capsule Blocks"),
+            w!("独立胶囊分块"),
         );
         let _ = AppendMenuW(
             menu,
             check(flags.auto_hide),
             CMD_TOGGLE_AUTOHIDE,
-            w!("Auto-Hide Dock"),
+            w!("自动隐藏 Dock"),
         );
         let _ = AppendMenuW(
             menu,
             check(flags.hide_native_taskbar),
             CMD_TOGGLE_TASKBAR,
-            w!("Hide Windows Taskbar"),
+            w!("隐藏原生任务栏"),
         );
         let _ = AppendMenuW(
             menu,
             check(flags.start_with_windows),
             CMD_TOGGLE_AUTOSTART,
-            w!("Start with Windows"),
+            w!("开机自启"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("Edit config.toml"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT_DOCK, w!("Quit Windows11 Dock"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("编辑配置文件 (config.toml)"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT_DOCK, w!("退出 Windows11 Dock"));
 
         let hwnd = HWND(owner_raw_hwnd as *mut c_void);
         let _ = SetForegroundWindow(hwnd);
@@ -116,6 +124,7 @@ pub fn show_dock_context_menu(
             CMD_OPEN => Some(ContextMenuAction::OpenOrFocus),
             CMD_TOGGLE_PIN => Some(ContextMenuAction::TogglePin),
             CMD_CLOSE_ALL => Some(ContextMenuAction::CloseAllWindows),
+            CMD_TOGGLE_MINIMIZED_ONLY => Some(ContextMenuAction::ToggleOnlyMinimized),
             CMD_CYCLE_THEME => Some(ContextMenuAction::CycleTheme),
             CMD_TOGGLE_BLOCKS => Some(ContextMenuAction::ToggleSeparateBlocks),
             CMD_TOGGLE_AUTOHIDE => Some(ContextMenuAction::ToggleAutoHide),

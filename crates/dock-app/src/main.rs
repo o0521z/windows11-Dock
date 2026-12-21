@@ -481,6 +481,21 @@ fn run_event_loop(
                                 hit_w.left + hit_w.width * 0.5,
                                 hit_w.top,
                             );
+                            // Clear tooltips and repaint before opening the native popup.
+                            let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
+                            let _ = renderer.render_frame(
+                                &last_frame,
+                                &state.items,
+                                icons,
+                                &effective_appearance(&state.config.appearance, backdrop.is_some()),
+                                state.config.dock.corner_radius,
+                                FrameExtras {
+                                    hovered_item: None,
+                                    hovered_widget: None,
+                                    dragged_item: None,
+                                    show_tooltip: false,
+                                },
+                            );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
                                     execute_widget_action(w.on_click(), anchor);
@@ -557,10 +572,31 @@ fn run_event_loop(
                         if let Some(p) = preview.as_mut() {
                             p.hide();
                         }
+                        // Clear tooltips and repaint before opening the native popup.
+                        let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
+                        let _ = state.apply(DockEvent::HoveredItemChanged {
+                            item_index: None,
+                            anchor_x: x,
+                            anchor_y: y,
+                        });
+                        let _ = renderer.render_frame(
+                            &last_frame,
+                            &state.items,
+                            icons,
+                            &effective_appearance(&state.config.appearance, backdrop.is_some()),
+                            state.config.dock.corner_radius,
+                            FrameExtras {
+                                hovered_item: None,
+                                hovered_widget: None,
+                                dragged_item: None,
+                                show_tooltip: false,
+                            },
+                        );
                         let hit_item = MagnificationEngine::hit_test(&last_frame, x, y)
                             .and_then(|idx| state.items.get(idx).cloned());
                         let item_ctx = hit_item.as_ref().map(|it| (it.pinned, it.is_running()));
                         let menu_flags = DockMenuFlags {
+                            only_show_minimized: state.config.dock.only_show_minimized,
                             separate_blocks: state.config.appearance.separate_blocks,
                             auto_hide: state.config.dock.auto_hide,
                             hide_native_taskbar: taskbar_guard.is_some(),
@@ -603,6 +639,15 @@ fn run_event_loop(
                                             close_window(w.hwnd);
                                         }
                                     }
+                                }
+                                ContextMenuAction::ToggleOnlyMinimized => {
+                                    state.config.dock.only_show_minimized =
+                                        !state.config.dock.only_show_minimized;
+                                    let open_windows = enumerate_user_windows();
+                                    let _ = state.apply(DockEvent::WindowsSynced(open_windows));
+                                    warm_icons(state, icons);
+                                    let _ = state.config.save_to_path(config_path);
+                                    needs_redraw = true;
                                 }
                                 ContextMenuAction::CycleTheme => {
                                     state.config.appearance.theme =
@@ -903,10 +948,13 @@ fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i
     use dock_core::WidgetAction;
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
-        open_notification_center, send_media_key, toggle_hidden_tray_overflow, MediaKey,
+        open_notification_center, open_start_menu, open_windows_search, send_media_key,
+        toggle_hidden_tray_overflow, MediaKey,
     };
 
     match action {
+        WidgetAction::OpenStartMenu => open_start_menu(),
+        WidgetAction::OpenWindowsSearch => open_windows_search(),
         WidgetAction::ToggleTrayOverflow => {
             toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
         }

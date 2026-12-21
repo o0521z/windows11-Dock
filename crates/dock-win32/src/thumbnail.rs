@@ -1,4 +1,5 @@
-//! Zero-copy live window thumbnail preview popup via `DwmRegisterThumbnail`.
+//! Zero-copy live window thumbnail preview popup via `DwmRegisterThumbnail`,
+//! styled with Windows 11 Acrylic rounded corners and click-to-focus support.
 
 use crate::Win32Error;
 
@@ -20,11 +21,16 @@ impl DwmThumbnailPreview {
             use windows::core::{w, PCWSTR};
             use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
             use windows::Win32::Graphics::Dwm::{
+                DwmExtendFrameIntoClientArea, DWMSBT_TRANSIENTWINDOW,
+                DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             };
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::Controls::MARGINS;
             use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+                CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, IsIconic, SetForegroundWindow,
+                ShowWindow, GWLP_USERDATA, SW_HIDE, SW_RESTORE, WM_LBUTTONUP,
+                RegisterClassW, CS_HREDRAW, CS_VREDRAW,
                 WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             };
 
@@ -34,6 +40,18 @@ impl DwmThumbnailPreview {
                 wparam: WPARAM,
                 lparam: LPARAM,
             ) -> LRESULT {
+                if msg == WM_LBUTTONUP {
+                    let src_raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
+                    if src_raw != 0 {
+                        let src = HWND(src_raw as *mut c_void);
+                        if IsIconic(src).as_bool() {
+                            let _ = ShowWindow(src, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(src);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return LRESULT(0);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
@@ -65,12 +83,36 @@ impl DwmThumbnailPreview {
             )
             .map_err(|e| Win32Error::Api(format!("CreateWindowExW preview: {e}")))?;
 
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(popup_hwnd, &margins);
+
+            let dark_val = 1i32;
+            let _ = DwmSetWindowAttribute(
+                popup_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const c_void,
+                std::mem::size_of_val(&dark_val) as u32,
+            );
+
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 popup_hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &corner as *const _ as *const c_void,
                 std::mem::size_of_val(&corner) as u32,
+            );
+
+            let backdrop = DWMSBT_TRANSIENTWINDOW;
+            let _ = DwmSetWindowAttribute(
+                popup_hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const c_void,
+                std::mem::size_of_val(&backdrop) as u32,
             );
 
             Ok(Self {
@@ -105,7 +147,8 @@ impl DwmThumbnailPreview {
                 DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
             };
             use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST,
+                 SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
             };
 
             let src = HWND(source_hwnd as *mut c_void);
@@ -116,15 +159,15 @@ impl DwmThumbnailPreview {
             let (popup_w, popup_h) = match DwmQueryThumbnailSourceSize(thumb_id) {
                 Ok(sz) if sz.cx > 0 && sz.cy > 0 => {
                     let aspect = (sz.cx as f32 / sz.cy as f32).clamp(0.8, 2.2);
-                    let w = 248;
+                    let w = 256;
                     let h = ((w as f32) / aspect).round() as i32;
-                    (w, h.clamp(110, 180))
+                    (w, h.clamp(116, 184))
                 }
-                _ => (248, 152),
+                _ => (256, 156),
             };
 
             let left = (anchor_screen_x - popup_w / 2).max(8);
-            let top = (anchor_screen_y - popup_h - 14).max(8);
+            let top = (anchor_screen_y - popup_h - 22).max(8);
             let _ = SetWindowPos(
                 self.popup_hwnd,
                 Some(HWND_TOPMOST),
@@ -135,7 +178,9 @@ impl DwmThumbnailPreview {
                 SWP_NOACTIVATE,
             );
 
-            let pad = 6;
+            SetWindowLongPtrW(self.popup_hwnd, GWLP_USERDATA, source_hwnd as isize);
+
+            let pad = 8;
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION
                     | DWM_TNP_VISIBLE
@@ -148,7 +193,7 @@ impl DwmThumbnailPreview {
                     bottom: popup_h - pad,
                 },
                 rcSource: RECT::default(),
-                opacity: 245,
+                opacity: 250,
                 fVisible: true.into(),
                 fSourceClientAreaOnly: false.into(),
             };
@@ -173,11 +218,12 @@ impl DwmThumbnailPreview {
         #[cfg(windows)]
         unsafe {
             use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
-            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, SW_HIDE};
 
             if let Some(id) = self.active_thumb.take() {
                 let _ = DwmUnregisterThumbnail(id);
             }
+            SetWindowLongPtrW(self.popup_hwnd, GWLP_USERDATA, 0);
             let _ = ShowWindow(self.popup_hwnd, SW_HIDE);
         }
         self.active_source_hwnd = None;
@@ -189,8 +235,10 @@ impl Drop for DwmThumbnailPreview {
         self.hide();
         #[cfg(windows)]
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-            let _ = DestroyWindow(self.popup_hwnd);
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+            if IsWindow(Some(self.popup_hwnd)).as_bool() {
+                let _ = DestroyWindow(self.popup_hwnd);
+            }
         }
     }
 }

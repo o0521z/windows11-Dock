@@ -131,6 +131,7 @@ mod tests {
     #[test]
     fn matching_long_subsequence_saturates_even_with_bonus() {
         let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::PinDroppedFile { path: "editor.exe".into() });
         let run = "a".repeat(40_000);
         state.config.pinned_apps[0].name = format!("{run}-b");
         let hits = search_dock(&format!("{run}b"), &state, 1);
@@ -140,6 +141,7 @@ mod tests {
     #[test]
     fn fuzzy_search_prioritizes_open_windows_and_matches_commands() {
         let mut state = DockState::new(DockConfig::default());
+        state.config.dock.only_show_minimized = false;
         state.apply(DockEvent::WindowsSynced(vec![WindowInfo {
             hwnd: 99,
             process_id: 12,

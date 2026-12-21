@@ -1,8 +1,7 @@
 use dock_core::{Widget, WidgetAction, WidgetContext, WidgetRenderModel};
 use std::time::Duration;
 
-/// Hidden system tray icons (`^`) trigger widget so background apps remain accessible
-/// after replacing the native Windows 11 taskbar.
+/// Hidden system tray icons (`▲`) expand button matching Windows 11's native overflow chevron.
 #[derive(Debug, Default)]
 pub struct TrayWidget;
 
@@ -12,7 +11,7 @@ impl Widget for TrayWidget {
     }
 
     fn title(&self) -> &'static str {
-        "Hidden Icons"
+        "隐藏的图标"
     }
 
     fn refresh_interval(&self) -> Option<Duration> {
@@ -27,8 +26,8 @@ impl Widget for TrayWidget {
         WidgetRenderModel {
             widget_id: self.id().to_string(),
             primary_text: "▲".to_string(),
-            secondary_text: Some("Tray".to_string()),
-            preferred_width: 44.0,
+            secondary_text: None,
+            preferred_width: 38.0,
             badge_count: None,
         }
     }
