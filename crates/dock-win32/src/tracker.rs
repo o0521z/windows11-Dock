@@ -15,8 +15,9 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+            EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW,
         };
 
@@ -43,6 +44,19 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
                 return BOOL(1);
+            }
+            let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+            if !is_app_window {
+                // Exclude owned dialogs and non-activating floating widgets/overlays
+                // so only genuine running taskbar applications appear on the dock.
+                if (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+                    return BOOL(1);
+                }
+                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                    if !owner.0.is_null() {
+                        return BOOL(1);
+                    }
+                }
             }
 
             let mut class_buf = [0u16; 128];

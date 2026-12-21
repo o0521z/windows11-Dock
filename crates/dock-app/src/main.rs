@@ -416,7 +416,7 @@ fn run_event_loop(
             SearchResultKind,
         };
         use dock_win32::fullscreen::{is_foreground_maximized, is_fullscreen_app_active};
-        use dock_win32::launch_or_activate;
+        use dock_win32::{launch_or_activate, toggle_or_launch_app};
         use dock_win32::launcher::{LauncherEvent, LauncherKeyOutcome};
         use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
         use dock_win32::sysinfo::{
@@ -567,14 +567,18 @@ fn run_event_loop(
                             needs_redraw = true;
                         } else if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             if let Some(item) = state.items.get(idx) {
-                                let existing = item.windows.first().map(|w| w.hwnd);
-                                if existing.is_none() {
+                                let hwnds: Vec<u64> =
+                                    item.windows.iter().map(|w| w.hwnd).collect();
+                                if hwnds.is_empty() {
                                     physics.trigger_bounce(idx);
                                     needs_redraw = true;
                                 }
-                                if let Err(err) = launch_or_activate(&item.executable, existing) {
-                                    warn!(app = %item.name, %err, "launch/activate failed");
+                                if let Err(err) = toggle_or_launch_app(&item.executable, &hwnds) {
+                                    warn!(app = %item.name, %err, "toggle/launch failed");
                                 }
+                                pending_window_resync.get_or_insert_with(|| {
+                                    Instant::now() + Duration::from_millis(120)
+                                });
                             }
                         } else if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)

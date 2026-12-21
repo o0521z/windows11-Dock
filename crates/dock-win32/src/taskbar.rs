@@ -262,13 +262,21 @@ pub fn set_native_taskbar_visible(visible: bool) {
     #[cfg(windows)]
     unsafe {
         use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::COLORREF;
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, FindWindowW, ShowWindow, SW_HIDE, SW_SHOW,
+            FindWindowExW, FindWindowW, GetWindowLongPtrW, SetLayeredWindowAttributes, ShowWindow,
+            GWL_EXSTYLE, LWA_ALPHA, SW_HIDE, SW_SHOW, WS_EX_LAYERED,
         };
 
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
 
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if visible
+                && (GetWindowLongPtrW(primary, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0
+            {
+                // Defense-in-depth: restore full opacity if an invisible UIA wake was interrupted.
+                let _ = SetLayeredWindowAttributes(primary, COLORREF(0), 255, LWA_ALPHA);
+            }
             let _ = ShowWindow(primary, cmd);
         }
 

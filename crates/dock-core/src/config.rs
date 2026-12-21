@@ -102,7 +102,7 @@ impl Default for DockSettings {
             multi_monitor_mode: MultiMonitorMode::FollowCursor,
             hide_native_taskbar: true,
             reserve_work_area: false,
-            only_show_minimized: true,
+            only_show_minimized: false,
             hide_on_maximized: true,
             auto_hide: false,
             hide_on_fullscreen: true,
@@ -194,7 +194,7 @@ pub struct DockConfig {
 }
 
 impl DockConfig {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+    pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 }
 
 impl Default for DockConfig {
@@ -239,6 +239,9 @@ impl DockConfig {
                 cfg.dock.hide_on_maximized = true;
                 cfg.dock.reserve_work_area = false;
             }
+            if prev_version < 4 {
+                cfg.dock.only_show_minimized = false;
+            }
             let _ = cfg.save_to_path(path);
         }
         Ok(cfg)
@@ -271,7 +274,7 @@ mod tests {
         let parsed: DockConfig = toml::from_str(&serialized).expect("deserialize");
         assert_eq!(parsed.schema_version, DockConfig::CURRENT_SCHEMA_VERSION);
         assert_eq!(parsed.dock.position, DockPosition::Bottom);
-        assert!(parsed.dock.only_show_minimized);
+        assert!(!parsed.dock.only_show_minimized);
         assert!(!parsed.dock.reserve_work_area);
         assert!(parsed.pinned_apps.is_empty());
         assert_eq!(parsed.widgets.left, vec!["start", "search"]);
@@ -297,7 +300,8 @@ mod tests {
         assert_eq!(cfg.widgets.left, ["start", "search"]);
         assert_eq!(cfg.widgets.right, ["tray"]);
         assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
-        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 3"));
+        assert!(!cfg.dock.only_show_minimized);
+        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 4"));
         cfg.dock.reserve_work_area = true;
         cfg.save_to_path(&path).unwrap();
         assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);

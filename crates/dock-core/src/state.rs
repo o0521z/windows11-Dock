@@ -561,9 +561,37 @@ mod tests {
     }
 
     #[test]
-    fn only_show_minimized_hides_active_unpinned_windows_and_shows_minimized() {
+    fn default_config_shows_all_running_unpinned_apps() {
         let mut state = DockState::new(DockConfig::default());
-        assert!(state.config.dock.only_show_minimized);
+        assert!(!state.config.dock.only_show_minimized);
+        state.apply(DockEvent::WindowsSynced(vec![
+            WindowInfo {
+                hwnd: 1,
+                process_id: 10,
+                title: "Active Browser".into(),
+                executable_path: r"C:\Apps\chrome.exe".into(),
+                is_foreground: true,
+                is_minimized: false,
+            },
+            WindowInfo {
+                hwnd: 2,
+                process_id: 20,
+                title: "Minimized Editor".into(),
+                executable_path: r"C:\Apps\Code.exe".into(),
+                is_foreground: false,
+                is_minimized: true,
+            },
+        ]));
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.items[0].id, "dyn:chrome.exe");
+        assert_eq!(state.items[1].id, "dyn:code.exe");
+    }
+
+    #[test]
+    fn only_show_minimized_hides_active_unpinned_windows_and_shows_minimized() {
+        let mut cfg = DockConfig::default();
+        cfg.dock.only_show_minimized = true;
+        let mut state = DockState::new(cfg);
         state.apply(DockEvent::WindowsSynced(vec![
             WindowInfo {
                 hwnd: 1,

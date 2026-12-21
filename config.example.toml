@@ -1,7 +1,7 @@
-# Windows 11 Dock v1.0.3 极简配置
+# Windows 11 Dock v1.0.5 极简配置
 # 配置文件位置：%APPDATA%\Windows11Dock\config.toml（右键 Dock -> 编辑配置文件）
 
-schema_version = 3
+schema_version = 4
 # 默认不预置无效的固定应用，可直接拖入 .exe / .lnk 到 Dock 固定，或右键运行中图标选择「固定到 Dock」
 pinned_apps = []
 
@@ -10,7 +10,7 @@ position = "bottom"                  # bottom | left | right | top
 multi_monitor_mode = "follow_cursor" # follow_cursor | primary_only
 hide_native_taskbar = true           # 隐藏 Windows 11 原生任务栏（崩溃由 dock-watchdog 自动恢复）
 reserve_work_area = false            # 默认不额外叠加 AppBar 边距，避免与隐藏的原生任务栏产生双倍间隔
-only_show_minimized = true           # 中间应用区仅显示最小化的窗口图标（+ 手动固定的应用）
+only_show_minimized = false          # false = 显示所有正在运行的可见桌面应用（隐藏/后台应用除外）；true = 仅显示最小化应用
 hide_on_maximized = true             # 应用最大化/全屏时自动隐藏 Dock，底部居中留一条唤醒条（点击唤出）
 auto_hide = false                    # 靠近屏幕底边自动滑出，移开自动隐藏
 hide_on_fullscreen = true            # 全屏游戏/视频自动让位
@@ -38,7 +38,7 @@ border_opacity = 0.18                # 玻璃高光描边不透明度
 show_running_indicator = true
 
 [widgets]
-# 极简默认布局：[Windows 开始键] [搜索框] | [最小化/固定应用] | [隐藏托盘图标展开键]
+# 极简默认布局：[Windows 开始键] [搜索框] | [运行中/固定应用] | [隐藏托盘图标展开键]
 # 也支持按需加入 "sysmon"、"media"、"volume"、"clock"
 left = ["start", "search"]
 right = ["tray"]

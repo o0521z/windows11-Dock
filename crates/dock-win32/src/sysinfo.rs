@@ -463,7 +463,80 @@ fn invoke_shell_tray_button(
     }
 }
 
-/// Triggers Windows 11 Start Menu via UI Automation with extended `VK_LWIN` fallback.
+/// RAII guard that wakes a hidden `Shell_TrayWnd` at 0% opacity (`WS_EX_LAYERED` + `LWA_ALPHA(0)`)
+/// so Windows 11's XAML Island / UI Automation responds cleanly with **zero visual taskbar flash**.
+/// On `Drop`, hides `Shell_TrayWnd` first and then restores full opacity (`255`) + original ex-style.
+#[cfg(windows)]
+struct InvisibleTrayWake {
+    tray_hwnd: windows::Win32::Foundation::HWND,
+    was_hidden: bool,
+    added_layered: bool,
+    orig_ex_style: isize,
+}
+
+#[cfg(windows)]
+impl InvisibleTrayWake {
+    unsafe fn acquire(tray_hwnd: windows::Win32::Foundation::HWND) -> Self {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW,
+            ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SW_SHOWNA, WS_EX_LAYERED,
+        };
+
+        let was_hidden = !IsWindowVisible(tray_hwnd).as_bool();
+        let orig_ex_style = GetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE);
+        let mut added_layered = false;
+
+        if was_hidden {
+            if (orig_ex_style & WS_EX_LAYERED.0 as isize) == 0 {
+                let _ = SetWindowLongPtrW(
+                    tray_hwnd,
+                    GWL_EXSTYLE,
+                    orig_ex_style | WS_EX_LAYERED.0 as isize,
+                );
+                added_layered = true;
+            }
+            // Make Shell_TrayWnd 100% transparent BEFORE showing it so the user sees ZERO flash!
+            let _ = SetLayeredWindowAttributes(tray_hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+        }
+
+        Self {
+            tray_hwnd,
+            was_hidden,
+            added_layered,
+            orig_ex_style,
+        }
+    }
+
+    fn was_hidden(&self) -> bool {
+        self.was_hidden
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InvisibleTrayWake {
+    fn drop(&mut self) {
+        if !self.was_hidden {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+            };
+
+            // Hide first while still alpha=0, then restore opacity/ex-style so it never flashes.
+            crate::taskbar::finish_shell_wake();
+            let _ = SetLayeredWindowAttributes(self.tray_hwnd, COLORREF(0), 255, LWA_ALPHA);
+            if self.added_layered {
+                let _ = SetWindowLongPtrW(self.tray_hwnd, GWL_EXSTYLE, self.orig_ex_style);
+            }
+        }
+    }
+}
+
+/// Triggers Windows 11 Start Menu via UI Automation with extended `VK_LWIN` fallback (zero taskbar flash).
 pub fn open_start_menu() {
     #[cfg(windows)]
     {
@@ -473,58 +546,44 @@ pub fn open_start_menu() {
                 use std::time::Duration;
                 use windows::core::{w, PCWSTR};
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    FindWindowW, IsWindowVisible, ShowWindow, SW_SHOWNA,
-                };
+                use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
                 let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else {
                     return;
                 };
                 let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
-                let was_hidden = primary_tray
-                    .map(|h| !IsWindowVisible(h).as_bool())
-                    .unwrap_or(false);
-                let mut invoked = false;
-                if let Some(tray_hwnd) = primary_tray {
-                    if was_hidden {
-                        let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    invoked = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::Start);
+                let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
+                if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
+                let invoked = primary_tray
+                    .map(|h| invoke_shell_tray_button(h, TaskbarUiaTarget::Start))
+                    .unwrap_or(false);
                 if !invoked && send_vk(VK_LWIN.0, false, true) {
                     std::thread::sleep(Duration::from_millis(25));
                     send_vk(VK_LWIN.0, true, true);
                 }
-                std::thread::sleep(Duration::from_millis(160));
-                if was_hidden {
-                    crate::taskbar::finish_shell_wake();
-                }
+                std::thread::sleep(Duration::from_millis(140));
             });
     }
 }
 
-/// Helper that momentarily reveals `Shell_TrayWnd` (if hidden) while firing a Windows Shell chord.
+/// Helper that invisibly wakes `Shell_TrayWnd` (at alpha=0, zero flash) while firing a Windows Shell action.
 #[cfg(windows)]
 fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option<TaskbarUiaTarget>) {
     use std::time::Duration;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_SHOWNA,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
 
     let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
     unsafe {
         let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
-        let was_hidden = primary_tray
-            .map(|h| !IsWindowVisible(h).as_bool())
-            .unwrap_or(false);
+        let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
+        if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let mut invoked = false;
         if let Some(tray_hwnd) = primary_tray {
-            if was_hidden {
-                let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
-                std::thread::sleep(Duration::from_millis(30));
-            }
             if let Some(target) = uia_target {
                 invoked = invoke_shell_tray_button(tray_hwnd, target);
             }
@@ -537,9 +596,6 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option
             send_win_chord(key_vk);
         }
         std::thread::sleep(Duration::from_millis(wait_ms));
-        if was_hidden {
-            crate::taskbar::finish_shell_wake();
-        }
     }
 }
 
@@ -550,7 +606,7 @@ pub fn open_windows_search() {
         let _ = std::thread::Builder::new()
             .name("dock-shell-search".into())
             .spawn(|| {
-                send_shell_chord_with_tray_wake(b'S' as u16, 220, Some(TaskbarUiaTarget::Search))
+                send_shell_chord_with_tray_wake(b'S' as u16, 200, Some(TaskbarUiaTarget::Search))
             });
     }
 }
@@ -561,14 +617,13 @@ pub fn open_notification_center() {
     {
         let _ = std::thread::Builder::new()
             .name("dock-shell-notify".into())
-            .spawn(|| send_shell_chord_with_tray_wake(b'N' as u16, 220, None));
+            .spawn(|| send_shell_chord_with_tray_wake(b'N' as u16, 200, None));
     }
 }
 
 /// Toggles Windows 11's native Hidden System Tray Icons overflow flyout
 /// (`TopLevelWindowForOverflowXamlIsland`) positioned cleanly above `(anchor_screen_x, anchor_screen_y)`.
-/// Uses UI Automation (`IUIAutomation`) first so it works even when `Shell_TrayWnd` is hidden
-/// or an elevated Administrator window has foreground focus, with `Win+B -> Space` fallback.
+/// Wakes `Shell_TrayWnd` at 0% opacity (zero visual taskbar flash) and invokes the chevron via UIA.
 pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
     #[cfg(windows)]
     {
@@ -581,9 +636,8 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
                 use windows::Win32::UI::WindowsAndMessaging::{
                     FindWindowW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
-                    SetForegroundWindow, SetWindowPos,
-                    ShowWindow, ShowWindowAsync, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW,
-                    SW_SHOWNA,
+                    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST,
+                    SWP_NOSIZE, SW_HIDE, SW_SHOW,
                 };
 
                 let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
@@ -595,7 +649,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                         let w = rc.right.saturating_sub(rc.left).max(120);
                         let h = rc.bottom.saturating_sub(rc.top).max(80);
                         let mut left = anchor_screen_x.saturating_sub(w / 2);
-                        let mut top = anchor_screen_y.saturating_sub(h).saturating_sub(24);
+                        let mut top = anchor_screen_y.saturating_sub(h).saturating_sub(38);
                         for m in enumerate_monitors() {
                             let right = m.left.saturating_add(m.width);
                             let bottom = m.top.saturating_add(m.height);
@@ -628,17 +682,12 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     }
                 }
 
-                // 2. Wake Shell_TrayWnd momentarily so its XAML Island chevron is live.
+                // 2. Invisibly wake Shell_TrayWnd (alpha=0) so its XAML Island chevron is live with zero flash.
                 let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
-                let was_hidden = primary_tray
-                    .map(|h| !IsWindowVisible(h).as_bool())
-                    .unwrap_or(false);
-
-                if let Some(tray_hwnd) = primary_tray {
-                    if was_hidden {
-                        let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
-                        std::thread::sleep(Duration::from_millis(35));
-                    }
+                let wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
+                let was_hidden = wake.as_ref().is_some_and(|w| w.was_hidden());
+                if was_hidden {
+                    std::thread::sleep(Duration::from_millis(25));
                 }
 
                 // 3. Primary strategy: invoke the hidden-icons chevron directly via UI Automation.
@@ -646,7 +695,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     .map(|h| invoke_shell_tray_button(h, TaskbarUiaTarget::HiddenTrayOverflow))
                     .unwrap_or(false);
 
-                // 4. Fallback strategy: focus tray and send extended Win+B -> Space.
+                // 4. Fallback strategy: focus invisible tray and send extended Win+B -> Space.
                 if !invoked {
                     if let Some(tray_hwnd) = primary_tray {
                         let _ = SetForegroundWindow(tray_hwnd);
@@ -655,7 +704,8 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     let sent = send_win_chord(b'B' as u16);
                     std::thread::sleep(Duration::from_millis(80));
                     // Never send a stray Space to an app if Explorer did not take focus.
-                    if sent && primary_tray == Some(GetForegroundWindow())
+                    if sent
+                        && primary_tray == Some(GetForegroundWindow())
                         && send_vk(VK_SPACE.0, false, false)
                     {
                         std::thread::sleep(Duration::from_millis(25));
@@ -691,16 +741,16 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     }
                 }
 
-                // 7. Re-hide native Shell_TrayWnd while preserving the open overflow flyout.
+                // 7. Re-hide native Shell_TrayWnd (still at alpha=0) while preserving the open overflow flyout.
                 if was_hidden {
-                    std::thread::sleep(Duration::from_millis(60));
-                    crate::taskbar::finish_shell_wake();
-                    if opened {
-                        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                            if !IsWindowVisible(overflow).as_bool() {
-                                let _ = ShowWindow(overflow, SW_SHOW);
-                                position_overflow(overflow);
-                            }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(wake);
+                if was_hidden && opened {
+                    if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+                        if !IsWindowVisible(overflow).as_bool() {
+                            let _ = ShowWindow(overflow, SW_SHOW);
+                            position_overflow(overflow);
                         }
                     }
                 }
