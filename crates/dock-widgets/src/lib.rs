@@ -5,6 +5,7 @@
 pub mod clock;
 pub mod media;
 pub mod sysmon;
+pub mod tray;
 pub mod volume;
 
 use dock_core::Widget;
@@ -12,15 +13,17 @@ use dock_core::Widget;
 pub use clock::ClockWidget;
 pub use media::MediaWidget;
 pub use sysmon::SystemMonitorWidget;
+pub use tray::TrayWidget;
 pub use volume::VolumeWidget;
 
-/// Creates a widget instance by config ID (e.g. `"clock"`, `"sysmon"`, `"media"`, `"volume"`).
+/// Creates a widget instance by config ID (e.g. `"clock"`, `"sysmon"`, `"media"`, `"volume"`, `"tray"`).
 pub fn create_widget(id: &str) -> Option<Box<dyn Widget>> {
     match id {
         "clock" => Some(Box::new(ClockWidget::default())),
         "sysmon" => Some(Box::new(SystemMonitorWidget::default())),
         "media" => Some(Box::new(MediaWidget::default())),
         "volume" => Some(Box::new(VolumeWidget::default())),
+        "tray" => Some(Box::new(TrayWidget)),
         _ => None,
     }
 }
@@ -86,6 +89,9 @@ mod tests {
         assert_eq!(vol.on_click(), WidgetAction::VolumeMuteToggle);
         assert_eq!(vol.on_scroll(120), WidgetAction::VolumeStep { delta: 1 });
         assert_eq!(vol.on_scroll(-120), WidgetAction::VolumeStep { delta: -1 });
+
+        let mut tray = create_widget("tray").expect("tray exists");
+        assert_eq!(tray.on_click(), WidgetAction::ToggleTrayOverflow);
     }
 }
 

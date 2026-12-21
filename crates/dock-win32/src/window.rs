@@ -207,7 +207,8 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         };
         use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -443,12 +444,21 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             tracing::warn!(%err, "global hotkey unavailable");
         }
 
-        let corner_pref = DWMWCP_ROUND;
+        // Keep the full-width transparent host surface strictly borderless (no 1px DWM top line).
+        // Rounded corners and frosted Acrylic blur belong exclusively to DockBackdropWindow + Direct2D.
+        let corner_pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner_pref as *const _ as *const c_void,
             std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
         );
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

@@ -58,11 +58,11 @@ procedure StopRunningDock();
 var
   ResultCode: Integer;
 begin
-  // Gracefully ask any running dock-app.exe to close before overwriting/uninstalling.
-  // dock-watchdog.exe automatically restores the Windows 11 taskbar once dock-app exits.
-  Exec('taskkill.exe', '/IM dock-app.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Gracefully close dock-app.exe WITHOUT /T so dock-watchdog.exe stays alive to restore
+  // the Windows 11 taskbar and apps launched from the dock are not terminated.
+  Exec('taskkill.exe', '/IM dock-app.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(350);
-  Exec('taskkill.exe', '/F /IM dock-app.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM dock-app.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

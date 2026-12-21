@@ -218,7 +218,7 @@ impl Default for DockConfig {
             ],
             widgets: WidgetsConfig {
                 left: vec!["sysmon".into()],
-                right: vec!["media".into(), "volume".into(), "clock".into()],
+                right: vec!["media".into(), "volume".into(), "tray".into(), "clock".into()],
             },
         }
     }
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(parsed.dock.position, DockPosition::Bottom);
         assert_eq!(parsed.pinned_apps.len(), 3);
         assert_eq!(parsed.widgets.left, vec!["sysmon"]);
-        assert_eq!(parsed.widgets.right, vec!["media", "volume", "clock"]);
+        assert_eq!(parsed.widgets.right, vec!["media", "volume", "tray", "clock"]);
     }
 }
 

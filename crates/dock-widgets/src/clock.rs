@@ -1,4 +1,4 @@
-use dock_core::{Widget, WidgetContext, WidgetRenderModel};
+use dock_core::{Widget, WidgetAction, WidgetContext, WidgetRenderModel};
 use std::time::Duration;
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -62,6 +62,10 @@ impl Widget for ClockWidget {
             preferred_width: 62.0,
             badge_count: None,
         }
+    }
+
+    fn on_click(&mut self) -> WidgetAction {
+        WidgetAction::OpenNotificationCenter
     }
 }
 

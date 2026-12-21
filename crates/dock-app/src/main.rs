@@ -20,7 +20,7 @@ use dock_widgets::create_widget;
 use dock_win32::appbar::AppBarReservation;
 use dock_win32::backdrop::DockBackdropWindow;
 use dock_win32::events::WinEventWatcher;
-use dock_win32::icons::extract_app_icon;
+use dock_win32::icons::{extract_app_icon, extract_window_icon};
 use dock_win32::launcher::QuickSearchPopup;
 use dock_win32::media::MediaSessionMonitor;
 use dock_win32::sysinfo::{local_clock_now, SystemSampler};
@@ -283,9 +283,22 @@ fn unix_now() -> u64 {
 
 fn warm_icons(state: &DockState, icons: &mut IconCache) {
     for item in &state.items {
-        let _ = icons.get_or_load(&item.executable, |path| {
-            extract_app_icon(path, ICON_EXTRACT_SIZE)
-        });
+        if icons.get(&item.executable).is_some() {
+            continue;
+        }
+        if !icons.contains_key(&item.executable) {
+            let bmp = extract_app_icon(&item.executable, ICON_EXTRACT_SIZE).or_else(|| {
+                item.windows
+                    .first()
+                    .and_then(|w| extract_window_icon(w.hwnd, ICON_EXTRACT_SIZE))
+            });
+            icons.insert(item.executable.clone(), bmp);
+        } else if let Some(win) = item.windows.first() {
+            // Retry via HICON once a previously unextracted pinned app starts running.
+            if let Some(bmp) = extract_window_icon(win.hwnd, ICON_EXTRACT_SIZE) {
+                icons.insert(item.executable.clone(), Some(bmp));
+            }
+        }
     }
 }
 
@@ -422,6 +435,11 @@ fn run_event_loop(
                                 sync_dwm_preview(window, state, preview);
                                 needs_redraw = true;
                             }
+                            let hovered_widget = MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                                .map(|w| w.model.widget_id.clone());
+                            if state.apply(DockEvent::HoveredWidgetChanged(hovered_widget)) {
+                                needs_redraw = true;
+                            }
                         }
                     }
                     WindowUiEvent::PointerLeft => {
@@ -459,9 +477,13 @@ fn run_event_loop(
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
                             let wid = hit_w.model.widget_id.clone();
+                            let anchor = window.client_to_screen(
+                                hit_w.left + hit_w.width * 0.5,
+                                hit_w.top,
+                            );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
-                                    execute_widget_action(w.on_click());
+                                    execute_widget_action(w.on_click(), anchor);
                                     needs_redraw = true;
                                     break;
                                 }
@@ -473,9 +495,13 @@ fn run_event_loop(
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
                             let wid = hit_w.model.widget_id.clone();
+                            let anchor = window.client_to_screen(
+                                hit_w.left + hit_w.width * 0.5,
+                                hit_w.top,
+                            );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
-                                    execute_widget_action(w.on_scroll(delta));
+                                    execute_widget_action(w.on_scroll(delta), anchor);
                                     needs_redraw = true;
                                     break;
                                 }
@@ -792,11 +818,16 @@ fn run_event_loop(
             if needs_redraw {
                 let left_models = collect_widget_models(left_widgets);
                 let right_models = collect_widget_models(right_widgets);
+                let mag_pointer_x = if state.hovered_widget.is_some() {
+                    None
+                } else {
+                    state.pointer_pos.map(|(x, _)| x)
+                };
                 last_frame = physics.step_three_zone(
                     &left_models,
                     state.items.len(),
                     &right_models,
-                    state.pointer_pos.map(|(x, _)| x),
+                    mag_pointer_x,
                     window.width as f32,
                     window.height as f32,
                     dt,
@@ -810,8 +841,15 @@ fn run_event_loop(
                 );
                 sync_backdrop(window, state, &last_frame, backdrop);
                 sync_appbar(taskbar_guard.is_some(), window, state, &last_frame, appbar);
+                let hovered_widget_idx = state.hovered_widget.as_deref().and_then(|wid| {
+                    last_frame
+                        .widgets
+                        .iter()
+                        .position(|w| w.model.widget_id == wid)
+                });
                 let extras = FrameExtras {
                     hovered_item: state.hovered_item,
+                    hovered_widget: hovered_widget_idx,
                     dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
                     show_tooltip: state.hover_preview.is_none(),
                 };
@@ -861,12 +899,18 @@ fn run_event_loop(
 }
 
 #[cfg(windows)]
-fn execute_widget_action(action: dock_core::WidgetAction) {
+fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i32)) {
     use dock_core::WidgetAction;
     use dock_win32::launch_or_activate;
-    use dock_win32::sysinfo::{send_media_key, MediaKey};
+    use dock_win32::sysinfo::{
+        open_notification_center, send_media_key, toggle_hidden_tray_overflow, MediaKey,
+    };
 
     match action {
+        WidgetAction::ToggleTrayOverflow => {
+            toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
+        }
+        WidgetAction::OpenNotificationCenter => open_notification_center(),
         WidgetAction::MediaPlayPause => send_media_key(MediaKey::PlayPause),
         WidgetAction::VolumeMuteToggle => send_media_key(MediaKey::VolumeMute),
         WidgetAction::VolumeStep { delta } => {

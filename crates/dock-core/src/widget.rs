@@ -56,6 +56,8 @@ pub struct WidgetRenderModel {
 pub enum WidgetAction {
     None,
     TogglePopup { widget_id: String },
+    ToggleTrayOverflow,
+    OpenNotificationCenter,
     MediaPlayPause,
     VolumeMuteToggle,
     VolumeStep { delta: i32 },

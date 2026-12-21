@@ -242,6 +242,155 @@ pub fn lock_workstation() {
     }
 }
 
+/// Sends a Windows-key shortcut (`Win + key_vk`) via `SendInput`.
+#[cfg(windows)]
+fn send_win_chord(key_vk: u16) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_LWIN,
+    };
+
+    let make = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                ..Default::default()
+            },
+        },
+    };
+
+    let inputs = [
+        make(VK_LWIN, false),
+        make(VIRTUAL_KEY(key_vk), false),
+        make(VIRTUAL_KEY(key_vk), true),
+        make(VK_LWIN, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Opens Windows 11 Calendar & Notification Center (`Win + N`).
+pub fn open_notification_center() {
+    #[cfg(windows)]
+    send_win_chord(b'N' as u16);
+}
+
+/// Toggles Windows 11's native Hidden System Tray Icons overflow flyout
+/// (`TopLevelWindowForOverflowXamlIsland`) positioned cleanly above `(anchor_screen_x, anchor_screen_y)`.
+pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use std::time::Duration;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_SPACE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowPos,
+            ShowWindow, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
+        };
+
+        let overflow_class = w!("TopLevelWindowForOverflowXamlIsland");
+
+        // 1. If the overflow popup already exists and is visible, close it cleanly.
+        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+            if IsWindowVisible(overflow).as_bool() {
+                let _ = ShowWindow(overflow, SW_HIDE);
+                return;
+            }
+        }
+
+        // 2. Temporarily reveal Shell_TrayWnd long enough for Windows 11's native Win+B -> Space
+        //    to materialize and open the authentic XAML hidden-icons flyout with full right-click support.
+        let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+        let was_hidden = primary_tray
+            .map(|h| !IsWindowVisible(h).as_bool())
+            .unwrap_or(false);
+
+        if let Some(tray_hwnd) = primary_tray {
+            if was_hidden {
+                let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+            }
+        }
+
+        send_win_chord(b'B' as u16);
+        std::thread::sleep(Duration::from_millis(60));
+
+        let space_inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_SPACE,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_SPACE,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&space_inputs, std::mem::size_of::<INPUT>() as i32);
+
+        // Wait briefly for Windows 11 XAML overflow island to materialize, then anchor it above our Dock.
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(35));
+            if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+                if IsWindowVisible(overflow).as_bool() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(overflow, &mut rc).is_ok() {
+                        let w = (rc.right - rc.left).max(120);
+                        let h = (rc.bottom - rc.top).max(80);
+                        let left = (anchor_screen_x - w / 2).max(8);
+                        let top = (anchor_screen_y - h - 14).max(8);
+                        let _ = SetWindowPos(
+                            overflow,
+                            Some(HWND_TOPMOST),
+                            left,
+                            top,
+                            0,
+                            0,
+                            SWP_NOSIZE,
+                        );
+                    }
+                    let _ = SetForegroundWindow(overflow);
+                    break;
+                }
+            }
+        }
+
+        // Re-hide native Shell_TrayWnd while leaving TopLevelWindowForOverflowXamlIsland open.
+        if let Some(tray_hwnd) = primary_tray {
+            if was_hidden {
+                let _ = ShowWindow(tray_hwnd, SW_HIDE);
+            }
+        }
+        // Fallback: if overflow already existed but stayed hidden, show it directly.
+        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+            if !IsWindowVisible(overflow).as_bool() {
+                let _ = ShowWindow(overflow, SW_SHOW);
+                let _ = SetForegroundWindow(overflow);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (anchor_screen_x, anchor_screen_y);
+    }
+}
+
 /// Returns the monitor bounds currently containing the mouse cursor (for `MultiMonitorMode::FollowCursor`).
 pub fn monitor_at_cursor() -> Option<crate::MonitorRect> {
     #[cfg(windows)]

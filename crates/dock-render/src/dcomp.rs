@@ -358,6 +358,15 @@ impl DockRenderer for DCompRenderer {
                 .CreateSolidColorBrush(&rgba(colors.indicator_rgba), None)
                 .map_err(|e| RenderError::Present(format!("dot brush: {e}")))?;
 
+            let widget_hover_rgba = if appearance.theme.is_dark() {
+                [1.0, 1.0, 1.0, 0.14]
+            } else {
+                [0.0, 0.0, 0.0, 0.09]
+            };
+            let widget_hover_brush = ctx
+                .CreateSolidColorBrush(&rgba(widget_hover_rgba), None)
+                .map_err(|e| RenderError::Present(format!("widget hover brush: {e}")))?;
+
             ctx.BeginDraw();
 
             ctx.Clear(Some(&D2D1_COLOR_F {
@@ -453,6 +462,20 @@ impl DockRenderer for DCompRenderer {
                         radiusY: slot.size * 0.22,
                     };
                     ctx.FillRoundedRectangle(&tile, &tile_brush);
+                    if let Some(item) = items.get(slot.index) {
+                        if let Some(ch) = item.name.chars().next() {
+                            let mono: Vec<u16> =
+                                ch.to_uppercase().to_string().encode_utf16().collect();
+                            ctx.DrawText(
+                                &mono,
+                                &self.widget_primary_fmt,
+                                &dest,
+                                &text_brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
                 }
 
                 if appearance.show_running_indicator
@@ -473,8 +496,22 @@ impl DockRenderer for DCompRenderer {
                 }
             }
 
-            // 3. Draw Left & Right zone widgets with crisp 1- or 2-line DirectWrite typography.
-            for w in &layout.widgets {
+            // 3. Draw Left & Right zone widgets with hover pill highlight and crisp 1- or 2-line DirectWrite typography.
+            for (w_idx, w) in layout.widgets.iter().enumerate() {
+                if extras.hovered_widget == Some(w_idx) {
+                    let hover_pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w.left - 3.0,
+                            top: w.top + 2.0,
+                            right: w.left + w.width + 3.0,
+                            bottom: w.top + w.height - 2.0,
+                        },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    ctx.FillRoundedRectangle(&hover_pill, &widget_hover_brush);
+                    ctx.DrawRoundedRectangle(&hover_pill, &border_brush, 0.8, None);
+                }
                 if let Some(sub) = &w.model.secondary_text {
                     let top_rect = D2D_RECT_F {
                         left: w.left,
@@ -525,36 +562,55 @@ impl DockRenderer for DCompRenderer {
                 }
             }
 
-            // 4. Draw floating macOS-style app name tooltip above the hovered icon.
+            // 4. Draw floating macOS-style tooltip above hovered app icon OR hovered widget.
             if extras.show_tooltip {
-                if let Some(idx) = extras.hovered_item {
-                    if let (Some(slot), Some(item)) = (layout.items.get(idx), items.get(idx)) {
-                        let label_w =
-                            (item.name.chars().count() as f32 * 7.2 + 24.0).clamp(64.0, 190.0);
-                        let label_h = 24.0;
-                        let tip_rect = D2D_RECT_F {
-                            left: slot.center_x - label_w * 0.5,
-                            top: (slot.bottom_y - slot.size - label_h - 10.0).max(4.0),
-                            right: slot.center_x + label_w * 0.5,
-                            bottom: (slot.bottom_y - slot.size - 10.0).max(4.0 + label_h),
+                let tooltip_target: Option<(f32, f32, String)> = if let Some(idx) = extras.hovered_item {
+                    layout
+                        .items
+                        .get(idx)
+                        .zip(items.get(idx))
+                        .map(|(slot, item)| (slot.center_x, slot.bottom_y - slot.size, item.name.clone()))
+                } else if let Some(w_idx) = extras.hovered_widget {
+                    layout.widgets.get(w_idx).map(|w| {
+                        let label = match w.model.widget_id.as_str() {
+                            "sysmon" => "Task Manager",
+                            "media" => "Play / Pause Media",
+                            "volume" => "Scroll Volume · Click Mute",
+                            "tray" => "Hidden Tray Icons",
+                            "clock" => "Calendar & Notifications",
+                            other => other,
                         };
-                        let tip_pill = D2D1_ROUNDED_RECT {
-                            rect: tip_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        ctx.FillRoundedRectangle(&tip_pill, &tooltip_bg_brush);
-                        ctx.DrawRoundedRectangle(&tip_pill, &border_brush, 0.8, None);
-                        let utf16: Vec<u16> = item.name.encode_utf16().collect();
-                        ctx.DrawText(
-                            &utf16,
-                            &self.tooltip_text_format,
-                            &tip_rect,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+                        (w.left + w.width * 0.5, w.top, label.to_string())
+                    })
+                } else {
+                    None
+                };
+
+                if let Some((anchor_cx, anchor_top, label)) = tooltip_target {
+                    let label_w = (label.chars().count() as f32 * 7.0 + 24.0).clamp(72.0, 210.0);
+                    let label_h = 24.0;
+                    let tip_rect = D2D_RECT_F {
+                        left: anchor_cx - label_w * 0.5,
+                        top: (anchor_top - label_h - 10.0).max(4.0),
+                        right: anchor_cx + label_w * 0.5,
+                        bottom: (anchor_top - 10.0).max(4.0 + label_h),
+                    };
+                    let tip_pill = D2D1_ROUNDED_RECT {
+                        rect: tip_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    ctx.FillRoundedRectangle(&tip_pill, &tooltip_bg_brush);
+                    ctx.DrawRoundedRectangle(&tip_pill, &border_brush, 0.8, None);
+                    let utf16: Vec<u16> = label.encode_utf16().collect();
+                    ctx.DrawText(
+                        &utf16,
+                        &self.tooltip_text_format,
+                        &tip_rect,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             }
 

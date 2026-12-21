@@ -48,5 +48,5 @@ executable = "msedge.exe"
 
 [widgets]
 left = ["sysmon"]
-right = ["media", "volume", "clock"]
+right = ["media", "volume", "tray", "clock"]
 

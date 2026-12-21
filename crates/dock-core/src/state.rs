@@ -90,6 +90,7 @@ pub enum DockEvent {
         anchor_x: f32,
         anchor_y: f32,
     },
+    HoveredWidgetChanged(Option<String>),
     ReorderPinned { from: usize, to: usize },
     PinApp(PinnedAppConfig),
     PinDroppedFile { path: String },
@@ -103,6 +104,7 @@ pub struct DockState {
     pub items: Vec<DockItem>,
     pub pointer_pos: Option<(f32, f32)>,
     pub hovered_item: Option<usize>,
+    pub hovered_widget: Option<String>,
     pub hover_preview: Option<HoverPreviewState>,
     pub drag: Option<DragState>,
     pub visibility: DockVisibility,
@@ -139,6 +141,7 @@ impl DockState {
             items,
             pointer_pos: None,
             hovered_item: None,
+            hovered_widget: None,
             hover_preview: None,
             drag: None,
             visibility,
@@ -173,9 +176,10 @@ impl DockState {
             DockEvent::PointerLeft => {
                 let had_pointer = self.pointer_pos.take().is_some();
                 let had_hover = self.hovered_item.take().is_some();
+                let had_widget = self.hovered_widget.take().is_some();
                 let had_preview = self.hover_preview.take().is_some();
                 let had_drag = self.drag.take().is_some();
-                let changed = had_pointer || had_hover || had_preview || had_drag;
+                let changed = had_pointer || had_hover || had_widget || had_preview || had_drag;
                 self.recompute_visibility();
                 changed
             }
@@ -215,6 +219,14 @@ impl DockState {
                     }
                 });
                 changed
+            }
+            DockEvent::HoveredWidgetChanged(widget_id) => {
+                if self.hovered_widget != widget_id {
+                    self.hovered_widget = widget_id;
+                    true
+                } else {
+                    false
+                }
             }
             DockEvent::FullscreenChanged(is_fullscreen) => {
                 if self.fullscreen_active != is_fullscreen {

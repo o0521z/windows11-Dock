@@ -21,6 +21,7 @@ pub enum RenderError {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameExtras {
     pub hovered_item: Option<usize>,
+    pub hovered_widget: Option<usize>,
     pub dragged_item: Option<usize>,
     pub show_tooltip: bool,
 }
