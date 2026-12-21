@@ -1,4 +1,4 @@
-# Windows 11 Dock v1.0.2 极简配置
+# Windows 11 Dock v1.0.3 极简配置
 # 配置文件位置：%APPDATA%\Windows11Dock\config.toml（右键 Dock -> 编辑配置文件）
 
 schema_version = 3

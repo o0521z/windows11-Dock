@@ -261,7 +261,7 @@ impl DockState {
             DockEvent::FullscreenChanged(is_fullscreen) => {
                 if self.fullscreen_active != is_fullscreen {
                     self.fullscreen_active = is_fullscreen;
-                    if is_fullscreen {
+                    if is_fullscreen && !self.maximized_active {
                         self.hover_preview = None;
                         self.wake_revealed = false;
                     }
@@ -382,17 +382,30 @@ impl DockState {
     }
 
     pub fn recompute_visibility(&mut self) {
+        if self.manually_hidden || !self.config.dock.hide_on_maximized {
+            self.wake_revealed = false;
+        }
         if self.manually_hidden {
             self.visibility = DockVisibility::ManuallyHidden;
+        } else if self.config.dock.hide_on_maximized && self.maximized_active {
+            self.visibility = if self.wake_revealed {
+                DockVisibility::Visible
+            } else {
+                DockVisibility::WakePill
+            };
         } else if self.config.dock.hide_on_fullscreen && self.fullscreen_active {
             self.visibility = DockVisibility::FullscreenHidden;
-        } else if self.config.dock.hide_on_maximized && self.maximized_active && !self.wake_revealed
-        {
-            self.visibility = DockVisibility::WakePill;
         } else if self.config.dock.auto_hide && !self.edge_revealed && self.pointer_pos.is_none() {
             self.visibility = DockVisibility::AutoHidden;
         } else {
             self.visibility = DockVisibility::Visible;
+        }
+        if self.is_hidden() {
+            self.hovered_item = None;
+            self.hovered_widget = None;
+            self.hover_preview = None;
+            self.drag = None;
+            self.pointer_pos = None;
         }
     }
 
@@ -592,6 +605,26 @@ mod tests {
 
         assert!(state.apply(DockEvent::MaximizedChanged(false)));
         assert_eq!(state.visibility, DockVisibility::Visible);
+    }
+
+    #[test]
+    fn fullscreen_wake_survives_auto_hide_and_respects_manual_hide() {
+        let mut state = DockState::new(DockConfig::default());
+        state.config.dock.auto_hide = true;
+        state.apply(DockEvent::MaximizedChanged(true));
+        state.apply(DockEvent::FullscreenChanged(true));
+        assert!(state.is_wake_pill_mode());
+        assert!(state.apply(DockEvent::WakeBarClicked));
+        assert_eq!(state.visibility, DockVisibility::Visible);
+        state.apply(DockEvent::PointerLeft);
+        assert!(state.is_wake_pill_mode());
+        state.apply(DockEvent::ToggleManualHide);
+        assert_eq!(state.visibility, DockVisibility::ManuallyHidden);
+        assert!(!state.apply(DockEvent::WakeBarClicked));
+        state.apply(DockEvent::ToggleManualHide);
+        state.config.dock.hide_on_maximized = false;
+        state.recompute_visibility();
+        assert_eq!(state.visibility, DockVisibility::FullscreenHidden);
     }
 
     #[test]

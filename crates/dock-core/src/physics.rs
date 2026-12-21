@@ -498,6 +498,17 @@ mod tests {
     }
 
     #[test]
+    fn wake_hit_is_centered_at_bottom_even_when_dock_slides_away() {
+        let mut engine = MagnificationEngine::new(0);
+        engine.set_hidden_progress(true);
+        let frame = engine.step(0, None, 1920.0, 164.0, 0.016,
+            &DockSettings::default(), &MagnificationConfig::default());
+        assert!(MagnificationEngine::hit_test_wake_pill(&frame, 960.0, 163.0));
+        assert!(!MagnificationEngine::hit_test_wake_pill(&frame, 960.0, 141.0));
+        assert!(!MagnificationEngine::hit_test_wake_pill(&frame, 877.0, 163.0));
+    }
+
+    #[test]
     fn hit_test_finds_expected_item() {
         let dock_cfg = DockSettings::default();
         let mag_cfg = MagnificationConfig::default();

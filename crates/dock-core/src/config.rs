@@ -277,4 +277,30 @@ mod tests {
         assert_eq!(parsed.widgets.left, vec!["start", "search"]);
         assert_eq!(parsed.widgets.right, vec!["tray"]);
     }
+
+    #[test]
+    fn migrates_unversioned_config_once_and_keeps_manual_pins() {
+        let path = std::env::temp_dir().join(format!("dock-{}-migration.toml", std::process::id()));
+        fs::write(&path, r#"
+            [dock]
+            reserve_work_area = true
+            [widgets]
+            left = ["sysmon"]
+            right = ["clock"]
+            [[pinned_apps]]
+            id = "pin:editor"
+            name = "Editor"
+            executable = "editor.exe"
+        "#).unwrap();
+        let mut cfg = DockConfig::load_from_path(&path).unwrap();
+        assert!(!cfg.dock.reserve_work_area);
+        assert_eq!(cfg.widgets.left, ["start", "search"]);
+        assert_eq!(cfg.widgets.right, ["tray"]);
+        assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
+        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 3"));
+        cfg.dock.reserve_work_area = true;
+        cfg.save_to_path(&path).unwrap();
+        assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);
+        fs::remove_file(path).unwrap();
+    }
 }

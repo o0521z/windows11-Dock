@@ -24,7 +24,7 @@ use dock_win32::icons::{extract_app_icon, extract_window_icon};
 use dock_win32::launcher::QuickSearchPopup;
 use dock_win32::media::MediaSessionMonitor;
 use dock_win32::sysinfo::{local_clock_now, SystemSampler};
-use dock_win32::taskbar::TaskbarGuard;
+use dock_win32::taskbar::{self, TaskbarGuard};
 use dock_win32::thumbnail::DwmThumbnailPreview;
 use dock_win32::tracker::enumerate_user_windows;
 use dock_win32::window::{create_dock_window, DockWindowHandle, HitBounds};
@@ -54,21 +54,10 @@ fn main() {
     );
 
     // 1. Spawn watchdog BEFORE hiding the native taskbar; refuse to hide if watchdog failed.
-    let restore_pinned_on_exit = !dock_win32::taskbar::is_native_taskbar_autohide();
-    let mut watchdog = if config.dock.hide_native_taskbar {
-        spawn_watchdog(restore_pinned_on_exit)
+    let (mut watchdog, mut taskbar_guard) = if config.dock.hide_native_taskbar {
+        hide_with_watchdog()
     } else {
-        None
-    };
-    let mut taskbar_guard = if config.dock.hide_native_taskbar {
-        if watchdog.is_some() {
-            Some(TaskbarGuard::hide())
-        } else {
-            warn!("dock-watchdog unavailable; keeping native Windows taskbar visible for safety");
-            None
-        }
-    } else {
-        None
+        (None, None)
     };
 
     // 2. Initialize Safe Rust state machine, icon cache, physics engine, and 3-zone widgets.
@@ -224,6 +213,9 @@ fn main() {
         initial_frame,
         &config_path,
     );
+    drop(appbar);
+    drop(taskbar_guard);
+    stop_watchdog(&mut watchdog);
 }
 
 fn effective_appearance(
@@ -572,6 +564,7 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::MouseWheel { x, y, delta } => {
+                        if state.is_hidden() { continue; }
                         if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
@@ -753,20 +746,12 @@ fn run_event_loop(
                                 ContextMenuAction::ToggleNativeTaskbar => {
                                     let want_hide = taskbar_guard.is_none();
                                     if want_hide {
-                                        let restore_pinned =
-                                            !dock_win32::taskbar::is_native_taskbar_autohide();
-                                        if watchdog.is_none() {
-                                            *watchdog = spawn_watchdog(restore_pinned);
-                                        }
-                                        if watchdog.is_some() {
-                                            state.config.dock.hide_native_taskbar = true;
-                                            *taskbar_guard = Some(TaskbarGuard::hide());
-                                        } else {
-                                            warn!("dock-watchdog unavailable; refusing to hide native taskbar");
-                                        }
+                                        (*watchdog, *taskbar_guard) = hide_with_watchdog();
+                                        state.config.dock.hide_native_taskbar = taskbar_guard.is_some();
                                     } else {
                                         state.config.dock.hide_native_taskbar = false;
                                         *taskbar_guard = None;
+                                        stop_watchdog(watchdog);
                                     }
                                     needs_redraw = true;
                                     let _ = state.config.save_to_path(config_path);
@@ -890,18 +875,6 @@ fn run_event_loop(
                 last_edge_poll = now;
                 needs_redraw |= retry_frame;
 
-                let maximized =
-                    is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
-                if state.apply(DockEvent::MaximizedChanged(maximized)) {
-                    physics.set_hidden_progress(state.is_hidden());
-                    if state.is_hidden() {
-                        if let Some(p) = preview.as_mut() {
-                            p.hide();
-                        }
-                    }
-                    needs_redraw = true;
-                }
-
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
                     && state.pointer_pos.is_none()
                 {
@@ -915,6 +888,18 @@ fn run_event_loop(
                             needs_redraw = true;
                         }
                     }
+                }
+
+                let maximized =
+                    is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
+                if state.apply(DockEvent::MaximizedChanged(maximized)) {
+                    physics.set_hidden_progress(state.is_hidden());
+                    if state.is_hidden() {
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                    }
+                    needs_redraw = true;
                 }
 
                 if state.config.dock.auto_hide {
@@ -1126,7 +1111,27 @@ fn resolve_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
-fn spawn_watchdog(restore_pinned: bool) -> Option<Child> {
+fn hide_with_watchdog() -> (Option<Child>, Option<TaskbarGuard>) {
+    let pinned = !taskbar::is_native_taskbar_autohide();
+    let areas = taskbar::snapshot_work_areas();
+    if let Some(child) = spawn_watchdog(pinned, &areas) {
+        (Some(child), Some(TaskbarGuard::hide_with_snapshot(pinned, areas)))
+    } else {
+        warn!("dock-watchdog unavailable; keeping native Windows taskbar visible");
+        (None, None)
+    }
+}
+
+// Disarm this session only after Drop has finished restoring Explorer.
+fn stop_watchdog(watchdog: &mut Option<Child>) {
+    if let Some(mut child) = watchdog.take() {
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_watchdog(restore_pinned: bool, areas: &[taskbar::WorkArea]) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let watchdog_name = if cfg!(windows) {
         "dock-watchdog.exe"
@@ -1142,6 +1147,9 @@ fn spawn_watchdog(restore_pinned: bool) -> Option<Child> {
     let pid = std::process::id().to_string();
     let mut cmd = Command::new(&watchdog_path);
     cmd.args(["--pid", &pid]);
+    for area in areas {
+        cmd.arg("--work-area").args(area.iter().map(i32::to_string));
+    }
     if restore_pinned {
         cmd.arg("--restore-pinned");
     }

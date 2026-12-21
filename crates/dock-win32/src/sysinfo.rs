@@ -310,9 +310,10 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
     use std::time::Duration;
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
+        FindWindowW, IsWindowVisible, ShowWindow, SW_SHOWNA,
     };
 
+    let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
     unsafe {
         let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
         let was_hidden = primary_tray
@@ -325,10 +326,8 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
         }
         send_win_chord(key_vk);
         std::thread::sleep(Duration::from_millis(wait_ms));
-        if let Some(tray_hwnd) = primary_tray {
-            if was_hidden {
-                let _ = ShowWindow(tray_hwnd, SW_HIDE);
-            }
+        if was_hidden {
+            crate::taskbar::finish_shell_wake();
         }
     }
 }
@@ -375,6 +374,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     ShowWindow, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
                 };
 
+                let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
                 let overflow_class = w!("TopLevelWindowForOverflowXamlIsland");
 
                 // 1. If the overflow popup already exists and is visible, close it cleanly.
@@ -452,10 +452,8 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 }
 
                 // Re-hide native Shell_TrayWnd while leaving TopLevelWindowForOverflowXamlIsland open.
-                if let Some(tray_hwnd) = primary_tray {
-                    if was_hidden {
-                        let _ = ShowWindow(tray_hwnd, SW_HIDE);
-                    }
+                if was_hidden {
+                    crate::taskbar::finish_shell_wake();
                 }
                 // Fallback: if overflow already existed but stayed hidden, show it directly.
                 if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {

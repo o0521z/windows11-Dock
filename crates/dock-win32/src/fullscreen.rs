@@ -56,10 +56,10 @@ pub fn is_foreground_maximized(dock_raw_hwnd: usize, dock_monitor: crate::Monito
                     | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
                     | "TopLevelWindowForOverflowXamlIsland"
-                    | "Windows11DockHost"
-                    | "Windows11DockBackdrop"
+                    | "Windows11DockHostWindow"
+                    | "Windows11DockAcrylicBackdrop"
                     | "Windows11DockQuickSearch"
-                    | "Windows11DockThumbnailPreview"
+                    | "Windows11DockPreviewPopup"
             ) {
                 return false;
             }
@@ -88,11 +88,9 @@ pub fn is_foreground_maximized(dock_raw_hwnd: usize, dock_monitor: crate::Monito
         if GetWindowRect(fg, &mut win_rc).is_err() {
             return false;
         }
-        let mon_w = (info.rcMonitor.right - info.rcMonitor.left).max(1);
-        let mon_h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
-        let win_w = win_rc.right - win_rc.left;
-        let win_h = win_rc.bottom - win_rc.top;
-        win_w * 100 >= mon_w * 98 && win_h * 100 >= mon_h * 98
+        let m = info.rcMonitor;
+        covers_axis(m.left, m.right, win_rc.left, win_rc.right)
+            && covers_axis(m.top, m.bottom, win_rc.top, win_rc.bottom)
     }
 
     #[cfg(not(windows))]
@@ -100,4 +98,17 @@ pub fn is_foreground_maximized(dock_raw_hwnd: usize, dock_monitor: crate::Monito
         let _ = (dock_raw_hwnd, dock_monitor);
         false
     }
+}
+
+#[cfg(any(windows, test))]
+fn covers_axis(start: i32, end: i32, lo: i32, hi: i32) -> bool {
+    let overlap = i64::from(end.min(hi)) - i64::from(start.max(lo));
+    end > start && overlap * 100 >= (i64::from(end) - i64::from(start)) * 98
+}
+
+#[test]
+fn coverage_counts_only_visible_overlap() {
+    assert!(covers_axis(-1000, 0, -980, 0));
+    assert!(!covers_axis(-1000, 0, -979, 21));
+    assert!(covers_axis(0, 1920, i32::MIN, i32::MAX));
 }

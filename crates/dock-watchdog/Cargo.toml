@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+dock-win32.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Threading",

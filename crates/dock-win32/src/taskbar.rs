@@ -15,22 +15,85 @@
 
 use tracing::info;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) static SHELL_WAKE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MANAGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn finish_shell_wake() {
+    if MANAGED.load(Ordering::Acquire) {
+        enforce_native_taskbar_hidden();
+        // A concurrent guard drop must win over a worker finishing late.
+        if !MANAGED.load(Ordering::Acquire) {
+            set_native_taskbar_visible(true);
+        }
+    }
+}
+
+// Monitor bounds followed by its original work rectangle, in physical pixels.
+pub type WorkArea = [i32; 8];
+
+pub fn snapshot_work_areas() -> Vec<WorkArea> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL,
+        };
+        return crate::sysinfo::enumerate_monitors().into_iter().filter_map(|m| {
+            let h = MonitorFromPoint(POINT { x: m.left, y: m.top }, MONITOR_DEFAULTTONULL);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(h, &mut info).as_bool() {
+                return None;
+            }
+            let (b, w) = (info.rcMonitor, info.rcWork);
+            Some([b.left, b.top, b.right, b.bottom, w.left, w.top, w.right, w.bottom])
+        }).collect();
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+pub fn restore_work_areas(areas: &[WorkArea]) {
+    // Leave reconfigured displays and newer AppBar reservations alone.
+    let current = snapshot_work_areas();
+    for &[x, y, r, b, left, top, right, bottom] in areas {
+        if current.contains(&[x, y, r, b, x, y, r, b])
+            && [x, y, r, b] != [left, top, right, bottom]
+            && x <= left && left < right && right <= r
+            && y <= top && top < bottom && bottom <= b
+        {
+            set_work_area([left, top, right, bottom]);
+        }
+    }
+}
+
 /// RAII guard that hides the Windows taskbar on creation, reclaims full-screen work area,
 /// suppresses accidental system resurrection while active, and restores cleanly on `Drop`.
 pub struct TaskbarGuard {
+    areas: Vec<WorkArea>,
     hidden: bool,
     restore_pinned: bool,
 }
 
 impl TaskbarGuard {
     pub fn hide() -> Self {
-        let restore_pinned = !is_native_taskbar_autohide();
+        Self::hide_with_snapshot(!is_native_taskbar_autohide(), snapshot_work_areas())
+    }
+
+    pub fn hide_with_snapshot(restore_pinned: bool, areas: Vec<WorkArea>) -> Self {
+        MANAGED.store(true, Ordering::Release);
         if restore_pinned {
             set_native_taskbar_autohide(true);
         }
         set_native_taskbar_visible(false);
         expand_work_area_to_fullscreen();
         Self {
+            areas,
             hidden: true,
             restore_pinned,
         }
@@ -43,6 +106,9 @@ impl TaskbarGuard {
         if !self.hidden {
             return false;
         }
+        let Ok(_lease) = SHELL_WAKE.try_lock() else {
+            return false;
+        };
         let rehidden = enforce_native_taskbar_hidden();
         if rehidden {
             expand_work_area_to_fullscreen();
@@ -56,10 +122,12 @@ impl TaskbarGuard {
 
     fn restore_inner(&mut self) {
         if self.hidden {
+            MANAGED.store(false, Ordering::Release);
             if self.restore_pinned {
                 set_native_taskbar_autohide(false);
             }
             set_native_taskbar_visible(true);
+            restore_work_areas(&self.areas);
             self.hidden = false;
         }
     }
@@ -121,29 +189,30 @@ pub fn set_native_taskbar_autohide(enabled: bool) {
 /// Expands every active monitor's desktop work area to the full monitor bounds so maximized
 /// windows fill 100% of the screen without leaving an empty gap where the Windows taskbar was.
 pub fn expand_work_area_to_fullscreen() {
+    for [x, y, r, b, left, top, right, bottom] in snapshot_work_areas() {
+        if [x, y, r, b] != [left, top, right, bottom] {
+            set_work_area([x, y, r, b]);
+        }
+    }
+}
+
+fn set_work_area(bounds: [i32; 4]) {
     #[cfg(windows)]
     unsafe {
-        use std::ffi::c_void;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::WindowsAndMessaging::{
             SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
         };
-
-        for mon in crate::sysinfo::enumerate_monitors() {
-            let mut rc = RECT {
-                left: mon.left,
-                top: mon.top,
-                right: mon.left.saturating_add(mon.width),
-                bottom: mon.top.saturating_add(mon.height),
-            };
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some((&mut rc as *mut RECT).cast::<c_void>()),
-                SPIF_SENDCHANGE,
-            );
+        let [left, top, right, bottom] = bounds;
+        let mut rc = RECT { left, top, right, bottom };
+        if let Err(err) = SystemParametersInfoW(
+            SPI_SETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), SPIF_SENDCHANGE,
+        ) {
+            tracing::warn!(%err, ?bounds, "cannot update monitor work area");
         }
     }
+    #[cfg(not(windows))]
+    let _ = bounds;
 }
 
 /// Checks if any primary or secondary Windows 11 taskbar became visible and re-hides it.
