@@ -21,6 +21,7 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
         };
 
         struct Collector {
+            paths: std::collections::HashMap<u32, String>,
             own_pid: u32,
             foreground: HWND,
             windows: Vec<WindowInfo>,
@@ -30,6 +31,12 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             let collector = &mut *(lparam.0 as *mut Collector);
 
             if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == collector.own_pid {
                 return BOOL(1);
             }
 
@@ -72,18 +79,14 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
                 return BOOL(1);
             }
 
-            let mut title_buf = vec![0u16; (title_len as usize).saturating_add(1)];
+            let mut title_buf = vec![0u16; (title_len as usize).min(32767) + 1];
             let copied = (GetWindowTextW(hwnd, &mut title_buf).max(0) as usize).min(title_buf.len());
             let title = String::from_utf16_lossy(&title_buf[..copied]);
 
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == collector.own_pid {
-                return BOOL(1);
-            }
             // Keep elevated/Administrator windows even if OpenProcess returns ACCESS_DENIED.
-            let executable_path =
-                query_process_path(pid).unwrap_or_else(|| format!("pid:{pid}"));
+            let executable_path = collector.paths.entry(pid)
+                .or_insert_with(|| query_process_path(pid).unwrap_or_else(|| format!("pid:{pid}")))
+                .clone();
 
             collector.windows.push(WindowInfo {
                 hwnd: hwnd.0 as u64,
@@ -119,6 +122,7 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
         }
 
         let mut collector = Collector {
+            paths: Default::default(),
             own_pid: std::process::id(),
             foreground: unsafe { GetForegroundWindow() },
             windows: Vec::new(),

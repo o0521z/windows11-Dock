@@ -289,7 +289,9 @@ fn warm_icons(state: &DockState, icons: &mut IconCache) {
             continue;
         }
         if !icons.contains_key(&item.executable) {
-            let bmp = extract_app_icon(&item.executable, ICON_EXTRACT_SIZE).or_else(|| {
+            let bmp = (!item.executable.starts_with("pid:"))
+                .then(|| extract_app_icon(&item.executable, ICON_EXTRACT_SIZE))
+                .flatten().or_else(|| {
                 item.windows
                     .first()
                     .and_then(|w| extract_window_icon(w.hwnd, ICON_EXTRACT_SIZE))
@@ -348,6 +350,42 @@ fn update_hit_bounds(
             .max(frame.wake_hit.left + frame.wake_hit.width),
         bottom: (frame.dock_top + frame.dock_height + 16.0).max(surface_h),
     });
+}
+
+#[cfg(any(windows, test))]
+fn in_dock_zone(
+    last_frame: &DockLayoutFrame,
+    (sx, sy): (i32, i32),
+    origin: (i32, i32),
+    surface_height: f32,
+    bottom_margin: f32,
+) -> bool {
+    let cx = sx.saturating_sub(origin.0) as f32;
+    let cy = sy.saturating_sub(origin.1) as f32;
+    let dock_left = last_frame.dock_left.min(last_frame.wake_hit.left) - 28.0;
+    let dock_right = (last_frame.dock_left + last_frame.dock_width)
+        .max(last_frame.wake_hit.left + last_frame.wake_hit.width)
+        + 28.0;
+    let resting_top = (surface_height - last_frame.dock_height - bottom_margin - 44.0).max(0.0);
+    let dock_top = (last_frame.dock_top - 44.0).min(resting_top).max(0.0);
+    let dock_bottom = surface_height + 6.0;
+    cx >= dock_left
+        && cx <= dock_right
+        && cy >= dock_top
+        && cy <= dock_bottom
+}
+
+#[test]
+fn wake_zone_includes_slide_and_excludes_browser_on_negative_monitor() {
+    let cfg = DockConfig::default();
+    let mut engine = MagnificationEngine::new(0);
+    engine.set_hidden_progress(true);
+    let frame = engine.step(0, None, 1920.0, 164.0, 0.05, &cfg.dock, &cfg.magnification);
+    let inside = |p| in_dock_zone(&frame, p, (-1920, -164), 164.0, cfg.dock.bottom_margin);
+    assert!(inside((-960, -1)));
+    assert!(inside((-960, -65)));
+    assert!(!inside((-960, -180)));
+    assert!(!inside((i32::MAX, -1)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +526,14 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::PointerLeft => {
+                        // Ignore synthetic leave messages while the wake animation changes hit bounds.
+                        if state.wake_revealed && state.drag.is_none()
+                            && cursor_pos().is_some_and(|pos| in_dock_zone(&last_frame, pos,
+                                (window.origin_x, window.origin_y), window.height as f32,
+                                state.config.dock.bottom_margin))
+                        {
+                            continue;
+                        }
                         if state.apply(DockEvent::PointerLeft) {
                             physics.set_hidden_progress(state.is_hidden());
                             if let Some(p) = preview.as_mut() {
@@ -662,7 +708,10 @@ fn run_event_loop(
                             MagnificationEngine::hit_test(&last_frame, x, y)
                                 .and_then(|idx| state.items.get(idx).cloned())
                         };
-                        let item_ctx = hit_item.as_ref().map(|it| (it.pinned, it.is_running()));
+                        // A transient process identifier cannot be persisted as a launch path.
+                        let item_ctx = hit_item.as_ref()
+                            .filter(|it| !it.executable.starts_with("pid:"))
+                            .map(|it| (it.pinned, it.is_running()));
                         let menu_flags = DockMenuFlags {
                             only_show_minimized: state.config.dock.only_show_minimized,
                             hide_on_maximized: state.config.dock.hide_on_maximized,
@@ -857,7 +906,7 @@ fn run_event_loop(
                 }
                 // Schedule a follow-up sync 260ms later so Windows minimize animations finish
                 // and `IsIconic(hwnd)` reflects the final minimized state cleanly.
-                pending_window_resync = Some(Instant::now() + Duration::from_millis(260));
+                pending_window_resync.get_or_insert_with(|| Instant::now() + Duration::from_millis(260));
                 let maximized =
                     is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
                 if state.apply(DockEvent::MaximizedChanged(maximized)) {
@@ -893,24 +942,9 @@ fn run_event_loop(
                 // area (even if Windows drops WM_MOUSELEAVE on WS_EX_NOACTIVATE popups).
                 if (state.wake_revealed || state.pointer_pos.is_some()) && state.drag.is_none() {
                     if let Some((sx, sy)) = cursor_pos() {
-                        let cx = (sx - window.origin_x) as f32;
-                        let cy = (sy - window.origin_y) as f32;
-                        let dock_left = last_frame.dock_left.min(last_frame.wake_hit.left) - 28.0;
-                        let dock_right = (last_frame.dock_left + last_frame.dock_width)
-                            .max(last_frame.wake_hit.left + last_frame.wake_hit.width)
-                            + 28.0;
-                        let surface_h = window.height as f32;
-                        let resting_top = (surface_h
-                            - last_frame.dock_height
-                            - state.config.dock.bottom_margin
-                            - 44.0)
-                            .max(0.0);
-                        let dock_top = (last_frame.dock_top - 44.0).min(resting_top).max(0.0);
-                        let dock_bottom = window.height as f32 + 6.0;
-                        let inside = cx >= dock_left
-                            && cx <= dock_right
-                            && cy >= dock_top
-                            && cy <= dock_bottom;
+                        let inside = in_dock_zone(&last_frame, (sx, sy),
+                            (window.origin_x, window.origin_y), window.height as f32,
+                            state.config.dock.bottom_margin);
                         if !inside && state.apply(DockEvent::PointerLeft) {
                             physics.set_hidden_progress(state.is_hidden());
                             if let Some(p) = preview.as_mut() {

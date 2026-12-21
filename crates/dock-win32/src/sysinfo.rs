@@ -263,7 +263,7 @@ pub fn lock_workstation() {
 
 /// Sends a single key press or release with proper hardware scan code and extended flag.
 #[cfg(windows)]
-fn send_vk(vk: u16, up: bool, extended: bool) {
+fn send_vk(vk: u16, up: bool, extended: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
@@ -289,26 +289,28 @@ fn send_vk(vk: u16, up: bool, extended: bool) {
         },
     }];
     unsafe {
-        let _ = SendInput(&input, std::mem::size_of::<INPUT>() as i32);
+        SendInput(&input, std::mem::size_of::<INPUT>() as i32) == 1
     }
 }
 
 /// Sends a Windows-key shortcut (`Win + key_vk`) with `KEYEVENTF_EXTENDEDKEY` and clean spacing.
 #[cfg(windows)]
-fn send_win_chord(key_vk: u16) {
+fn send_win_chord(key_vk: u16) -> bool {
     use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
 
-    send_vk(VK_LWIN.0, false, true);
+    if !send_vk(VK_LWIN.0, false, true) {
+        return false;
+    }
     std::thread::sleep(Duration::from_millis(25));
-    send_vk(key_vk, false, false);
+    let pressed = send_vk(key_vk, false, false);
     std::thread::sleep(Duration::from_millis(25));
-    send_vk(key_vk, true, false);
+    let released = pressed && send_vk(key_vk, true, false);
     std::thread::sleep(Duration::from_millis(20));
-    send_vk(VK_LWIN.0, true, true);
+    send_vk(VK_LWIN.0, true, true) && released
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy)]
 enum TaskbarUiaTarget {
     Start,
@@ -316,9 +318,40 @@ enum TaskbarUiaTarget {
     HiddenTrayOverflow,
 }
 
-/// Invokes a native Windows 11 XAML taskbar button directly through Microsoft UI Automation
-/// (`IUIAutomation`), which works reliably even when `Shell_TrayWnd` is hidden/auto-hidden
-/// and even when an elevated (Administrator) window currently holds foreground focus.
+#[cfg(any(windows, test))]
+impl TaskbarUiaTarget {
+    // Prefer stable identifiers. SystemTrayIcon alone also describes arbitrary apps.
+    fn rank(self, id: &str, name: &str) -> u8 {
+        let label = name.trim().to_ascii_lowercase();
+        match self {
+            Self::Start if id == "StartButton" => 2,
+            Self::Search if matches!(id, "SearchButton" | "SearchBox") => 2,
+            Self::HiddenTrayOverflow if matches!(id,
+                "OverflowButton" | "SystemTray.ShowHiddenIconsButton" | "1502") => 2,
+            Self::Start if id.is_empty() && matches!(label.as_str(), "开始" | "開始" | "start") => 1,
+            Self::Search if id.is_empty() && matches!(label.as_str(), "搜索" | "搜尋" | "search") => 1,
+            Self::HiddenTrayOverflow if matches!(id, "" | "SystemTrayIcon")
+                && matches!(label.as_str(), "显示隐藏的图标" | "显示隐藏图标" | "顯示隱藏的圖示"
+                    | "顯示隱藏圖示" | "show hidden icons" | "hidden icons menu"
+                    | "隐藏的图标菜单" | "隱藏的圖示功能表") => 1,
+            _ => 0,
+        }
+    }
+}
+
+#[test]
+fn shell_targets_reject_unrelated_tray_apps() {
+    use TaskbarUiaTarget::*;
+    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "Hidden VPN"), 0);
+    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "Search"), 0);
+    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "显示隐藏的图标"), 1);
+    assert_eq!(HiddenTrayOverflow.rank("OverflowButton", ""), 2);
+    assert_eq!(Search.rank("", "搜索"), 1);
+    assert_eq!(Search.rank("StartButton", "Search"), 0);
+    assert_eq!(Start.rank("StartButton", ""), 2);
+}
+
+/// Invoke Explorer's own controls without sending input to the foreground application.
 #[cfg(windows)]
 fn invoke_shell_tray_button(
     tray_hwnd: windows::Win32::Foundation::HWND,
@@ -332,11 +365,20 @@ fn invoke_shell_tray_button(
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
         IUIAutomationTogglePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-        UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_TogglePatternId,
+        UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_InvokePatternId, UIA_TogglePatternId,
     };
 
     unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return false;
+        }
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        let _apartment = Apartment;
         let result = (|| -> bool {
             let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
                 &CUIAutomation,
@@ -353,6 +395,14 @@ fn invoke_shell_tray_button(
                 &VARIANT::from(UIA_ButtonControlTypeId.0 as i32),
             ) else {
                 return false;
+            };
+            let btn_cond = if matches!(target, TaskbarUiaTarget::Search) {
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_EditControlTypeId.0))
+                    .and_then(|edit| uia.CreateOrCondition(&btn_cond, &edit))
+                    .unwrap_or(btn_cond)
+            } else {
+                btn_cond
             };
             let Ok(buttons) = root.FindAll(TreeScope_Descendants, &btn_cond) else {
                 return false;
@@ -374,44 +424,16 @@ fn invoke_shell_tray_button(
                     .CurrentName()
                     .map(|b| b.to_string())
                     .unwrap_or_default();
-                let name_lower = name.to_ascii_lowercase();
-
-                match target {
-                    TaskbarUiaTarget::Start => {
-                        if auto_id == "StartButton" {
-                            best_el = Some(el);
-                            break;
-                        }
+                if !el.CurrentIsEnabled().is_ok_and(|v| v.as_bool()) {
+                    continue;
+                }
+                match target.rank(&auto_id, &name) {
+                    2 => {
+                        best_el = Some(el);
+                        break;
                     }
-                    TaskbarUiaTarget::Search => {
-                        if auto_id == "SearchButton"
-                            || auto_id == "SearchBox"
-                            || name == "搜索"
-                            || name == "搜尋"
-                            || name_lower == "search"
-                        {
-                            best_el = Some(el);
-                            break;
-                        }
-                    }
-                    TaskbarUiaTarget::HiddenTrayOverflow => {
-                        let is_chevron_name = name.contains("隐藏")
-                            || name.contains("隱藏")
-                            || name_lower.contains("hidden")
-                            || name_lower.contains("overflow")
-                            || name_lower.contains("chevron");
-                        if auto_id == "OverflowButton"
-                            || auto_id == "SystemTray.ShowHiddenIconsButton"
-                            || auto_id == "1502"
-                            || is_chevron_name
-                        {
-                            best_el = Some(el);
-                            break;
-                        }
-                        if auto_id == "SystemTrayIcon" && fallback_el.is_none() {
-                            fallback_el = Some(el);
-                        }
-                    }
+                    1 if fallback_el.is_none() => fallback_el = Some(el),
+                    _ => {}
                 }
             }
 
@@ -432,12 +454,11 @@ fn invoke_shell_tray_button(
                     return true;
                 }
             }
-            false
+            matches!(target, TaskbarUiaTarget::Search)
+                && el.CurrentControlType().ok() == Some(UIA_EditControlTypeId)
+                && el.SetFocus().is_ok()
         })();
 
-        if com_ok {
-            CoUninitialize();
-        }
         result
     }
 }
@@ -471,8 +492,7 @@ pub fn open_start_menu() {
                     }
                     invoked = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::Start);
                 }
-                if !invoked {
-                    send_vk(VK_LWIN.0, false, true);
+                if !invoked && send_vk(VK_LWIN.0, false, true) {
                     std::thread::sleep(Duration::from_millis(25));
                     send_vk(VK_LWIN.0, true, true);
                 }
@@ -560,7 +580,8 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 use windows::Win32::Foundation::{HWND, RECT};
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    FindWindowW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowPos,
+                    FindWindowW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+                    SetForegroundWindow, SetWindowPos,
                     ShowWindow, ShowWindowAsync, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW,
                     SW_SHOWNA,
                 };
@@ -571,10 +592,21 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 let position_overflow = |overflow: HWND| {
                     let mut rc = RECT::default();
                     if GetWindowRect(overflow, &mut rc).is_ok() {
-                        let w = (rc.right - rc.left).max(120);
-                        let h = (rc.bottom - rc.top).max(80);
-                        let left = (anchor_screen_x - w / 2).max(8);
-                        let top = (anchor_screen_y - h - 24).max(8);
+                        let w = rc.right.saturating_sub(rc.left).max(120);
+                        let h = rc.bottom.saturating_sub(rc.top).max(80);
+                        let mut left = anchor_screen_x.saturating_sub(w / 2);
+                        let mut top = anchor_screen_y.saturating_sub(h).saturating_sub(24);
+                        for m in enumerate_monitors() {
+                            let right = m.left.saturating_add(m.width);
+                            let bottom = m.top.saturating_add(m.height);
+                            if (m.left..right).contains(&anchor_screen_x)
+                                && (m.top..bottom).contains(&anchor_screen_y)
+                            {
+                                left = left.clamp(m.left, right.saturating_sub(w).max(m.left));
+                                top = top.clamp(m.top, bottom.saturating_sub(h).max(m.top));
+                                break;
+                            }
+                        }
                         let _ = SetWindowPos(
                             overflow,
                             Some(HWND_TOPMOST),
@@ -620,12 +652,15 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                         let _ = SetForegroundWindow(tray_hwnd);
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    send_win_chord(b'B' as u16);
+                    let sent = send_win_chord(b'B' as u16);
                     std::thread::sleep(Duration::from_millis(80));
-                    send_vk(VK_SPACE.0, false, false);
-                    std::thread::sleep(Duration::from_millis(25));
-                    send_vk(VK_SPACE.0, true, false);
-                    invoked = true;
+                    // Never send a stray Space to an app if Explorer did not take focus.
+                    if sent && primary_tray == Some(GetForegroundWindow())
+                        && send_vk(VK_SPACE.0, false, false)
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                        invoked = send_vk(VK_SPACE.0, true, false);
+                    }
                 }
 
                 // 5. Wait for Windows 11's XAML overflow island to materialize, then anchor it above our Dock.
@@ -649,8 +684,10 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
                         let _ = ShowWindowAsync(overflow, SW_SHOW);
                         std::thread::sleep(Duration::from_millis(45));
-                        position_overflow(overflow);
                         opened = IsWindowVisible(overflow).as_bool();
+                        if opened {
+                            position_overflow(overflow);
+                        }
                     }
                 }
 
