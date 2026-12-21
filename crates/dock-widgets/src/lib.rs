@@ -1,0 +1,91 @@
+#![forbid(unsafe_code)]
+
+//! Built-in 100% Safe Rust widgets for the 3-zone dock bar.
+
+pub mod clock;
+pub mod media;
+pub mod sysmon;
+pub mod volume;
+
+use dock_core::Widget;
+
+pub use clock::ClockWidget;
+pub use media::MediaWidget;
+pub use sysmon::SystemMonitorWidget;
+pub use volume::VolumeWidget;
+
+/// Creates a widget instance by config ID (e.g. `"clock"`, `"sysmon"`, `"media"`, `"volume"`).
+pub fn create_widget(id: &str) -> Option<Box<dyn Widget>> {
+    match id {
+        "clock" => Some(Box::new(ClockWidget::default())),
+        "sysmon" => Some(Box::new(SystemMonitorWidget::default())),
+        "media" => Some(Box::new(MediaWidget::default())),
+        "volume" => Some(Box::new(VolumeWidget::default())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dock_core::{LocalClock, NowPlayingInfo, SystemMetrics, WidgetAction, WidgetContext};
+
+    #[test]
+    fn creates_and_updates_clock_and_sysmon_widgets() {
+        let mut clock = create_widget("clock").expect("clock exists");
+        let changed = clock.update(&WidgetContext {
+            now_unix_secs: 1_700_000_000,
+            utc_offset_secs: 8 * 3600,
+            local_clock: Some(LocalClock {
+                hour: 16,
+                minute: 45,
+                day: 21,
+                weekday: 1,
+            }),
+            metrics: SystemMetrics::default(),
+            now_playing: None,
+        });
+        assert!(changed);
+        let cm = clock.render_model();
+        assert_eq!(cm.primary_text, "16:45");
+        assert_eq!(cm.secondary_text.as_deref(), Some("Mon 21"));
+
+        let mut sysmon = create_widget("sysmon").expect("sysmon exists");
+        assert!(sysmon.update(&WidgetContext {
+            metrics: SystemMetrics {
+                cpu_percent: 23.4,
+                ram_percent: 61.8,
+                ram_used_gb: 19.8,
+                ram_total_gb: 32.0,
+            },
+            ..Default::default()
+        }));
+        let sm = sysmon.render_model();
+        assert_eq!(sm.primary_text, "CPU 23%");
+        assert_eq!(sm.secondary_text.as_deref(), Some("RAM 62%"));
+    }
+
+    #[test]
+    fn media_widget_renders_live_smtc_metadata_and_truncates_utf8_safely() {
+        let mut media = create_widget("media").expect("media exists");
+        assert!(media.update(&WidgetContext {
+            now_playing: Some(NowPlayingInfo {
+                title: "夜曲 (Nocturne in E-Flat Major)".into(),
+                artist: "周杰伦 Jay Chou".into(),
+                is_playing: true,
+            }),
+            ..Default::default()
+        }));
+        let m = media.render_model();
+        assert!(m.primary_text.starts_with("⏸ "));
+        assert!(m.primary_text.ends_with('…'));
+        assert_eq!(m.preferred_width, 112.0);
+        assert_eq!(media.on_click(), WidgetAction::MediaPlayPause);
+
+        let mut vol = create_widget("volume").expect("volume exists");
+        assert_eq!(vol.on_click(), WidgetAction::VolumeMuteToggle);
+        assert_eq!(vol.on_scroll(120), WidgetAction::VolumeStep { delta: 1 });
+        assert_eq!(vol.on_scroll(-120), WidgetAction::VolumeStep { delta: -1 });
+    }
+}
+

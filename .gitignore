@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+*.pdb
+*.exe
+*.dll
+*.log
+.DS_Store
+.vscode/
+.idea/
+config.local.toml

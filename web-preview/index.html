@@ -1,0 +1,1302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Windows 11 Dock v1.0.0 — 最终版交互式效果预览</title>
+<style>
+  :root {
+    --radius: 12px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    color: var(--foreground, #eef2ff);
+  }
+  .showcase {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }
+
+  /* Interactive Desktop Stage */
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 430px;
+    border-radius: var(--radius);
+    overflow: hidden;
+    border: 1px solid var(--border, rgba(255,255,255,0.12));
+    user-select: none;
+    background:
+      radial-gradient(65% 80% at 74% 26%, rgba(56, 189, 248, 0.34), transparent 60%),
+      radial-gradient(60% 75% at 22% 72%, rgba(99, 102, 241, 0.36), transparent 60%),
+      radial-gradient(45% 55% at 50% 48%, rgba(14, 165, 233, 0.22), transparent 68%),
+      linear-gradient(135deg, #090d1b 0%, #101830 48%, #0b1224 100%);
+    transition: background 0.35s ease;
+  }
+  .stage.light-wall {
+    background:
+      radial-gradient(65% 80% at 74% 26%, rgba(56, 189, 248, 0.32), transparent 60%),
+      radial-gradient(58% 74% at 24% 74%, rgba(129, 140, 248, 0.28), transparent 60%),
+      linear-gradient(135deg, #dde7f9 0%, #eef3fc 52%, #d8e4f7 100%);
+  }
+
+  .stage-hud {
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    right: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    z-index: 6;
+    pointer-events: none;
+  }
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(10, 14, 24, 0.62);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e8eefc;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .hud-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #34d399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+  }
+  .hud-dot.active {
+    background: #38bdf8;
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+  }
+
+  /* Toast notification inside stage */
+  .stage-toast {
+    position: absolute;
+    top: 48px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-8px);
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(14, 20, 34, 0.88);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #e0f2fe;
+    font-size: 11.5px;
+    font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.2s ease;
+    z-index: 25;
+  }
+  .stage-toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* Simulated Windows */
+  .sim-windows {
+    position: absolute;
+    inset: 46px 18px 112px 18px;
+    pointer-events: none;
+  }
+  .sim-win {
+    position: absolute;
+    width: 278px;
+    height: 174px;
+    border-radius: 10px;
+    background: rgba(17, 22, 34, 0.86);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.38);
+    color: #e2e8f0;
+    overflow: hidden;
+    pointer-events: auto;
+    transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s;
+  }
+  .stage.light-wall .sim-win {
+    background: rgba(255, 255, 255, 0.86);
+    border-color: rgba(15, 23, 42, 0.12);
+    color: #1e293b;
+  }
+  .sim-win.focused {
+    border-color: rgba(56, 189, 248, 0.55);
+    box-shadow: 0 22px 48px rgba(0, 0, 0, 0.45);
+  }
+  .sim-win.minimized {
+    opacity: 0;
+    transform: translateY(40px) scale(0.86);
+    pointer-events: none;
+  }
+  .sim-win-bar {
+    height: 28px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    background: rgba(255,255,255,0.04);
+  }
+  .stage.light-wall .sim-win-bar {
+    border-bottom-color: rgba(15, 23, 42, 0.08);
+    background: rgba(15, 23, 42, 0.03);
+  }
+  .sim-win-btns { display: flex; gap: 5px; }
+  .sim-win-btn {
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    opacity: 0.72;
+    cursor: pointer;
+    font-size: 11px;
+    line-height: 18px;
+    padding: 0;
+  }
+  .sim-win-btn:hover { background: rgba(255,255,255,0.12); opacity: 1; }
+  .sim-win-body {
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.55;
+    opacity: 0.88;
+  }
+
+  /* Quick Search Overlay (dock-core::search) */
+  .search-modal {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%) scale(0.96);
+    width: 340px;
+    max-width: calc(100% - 28px);
+    border-radius: 14px;
+    background: rgba(15, 19, 30, 0.94);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.58);
+    padding: 10px;
+    z-index: 28;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+  .search-modal.open {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(-50%) scale(1);
+  }
+  .search-input {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: 9px;
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    background: rgba(255, 255, 255, 0.06);
+    color: #f8fafc;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .search-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 170px;
+    overflow-y: auto;
+  }
+  .search-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 11.5px;
+    color: #e2e8f0;
+  }
+  .search-row:hover, .search-row.first { background: rgba(56, 189, 248, 0.2); }
+  .search-sub { font-size: 10px; color: #94a3b8; }
+
+  /* Fullscreen overlay */
+  .fullscreen-banner {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 50% 42%, rgba(30, 41, 59, 0.92), rgba(7, 10, 19, 0.97));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: #f8fafc;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s ease;
+    z-index: 4;
+  }
+  .fullscreen-banner.on { opacity: 1; }
+  .fullscreen-banner strong { font-size: 14.5px; }
+  .fullscreen-banner span { font-size: 11.5px; color: #94a3b8; }
+
+  /* DWM Live Preview Popup */
+  .dwm-preview {
+    position: absolute;
+    bottom: 116px;
+    width: 204px;
+    padding: 8px;
+    border-radius: 12px;
+    background: rgba(14, 18, 28, 0.9);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    color: #f1f5f9;
+    transform: translateX(-50%) translateY(6px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.14s ease, transform 0.16s ease;
+    z-index: 20;
+  }
+  .dwm-preview.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+    pointer-events: auto;
+  }
+  .dwm-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .dwm-preview-tag {
+    font-size: 9.5px;
+    font-family: var(--font-mono);
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+  }
+  .dwm-thumb {
+    height: 82px;
+    border-radius: 7px;
+    padding: 8px;
+    background: linear-gradient(145deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.98));
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    overflow: hidden;
+    cursor: pointer;
+  }
+
+  /* Tooltip */
+  .dock-tooltip {
+    position: absolute;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: rgba(12, 16, 26, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #f8fafc;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    transform: translateX(-50%);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.1s ease;
+    z-index: 19;
+  }
+  .dock-tooltip.show { opacity: 1; }
+
+  /* Right-Click Full Dock Context Menu */
+  .ctx-menu {
+    position: absolute;
+    min-width: 176px;
+    padding: 5px;
+    border-radius: 10px;
+    background: rgba(17, 21, 31, 0.95);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.54);
+    z-index: 30;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ctx-menu.open { display: flex; }
+  .ctx-btn {
+    border: none;
+    background: transparent;
+    color: #eef2ff;
+    font-size: 11.5px;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    justify-content: space-between;
+  }
+  .ctx-btn:hover { background: rgba(56, 189, 248, 0.22); }
+  .ctx-sep { height: 1px; background: rgba(255,255,255,0.12); margin: 3px 4px; }
+
+  /* 3-Zone Dock Container */
+  .dock-layer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 136px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 12px;
+    z-index: 15;
+    pointer-events: none;
+  }
+  .dock-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: flex-end;
+    padding: 8px 12px;
+    border-radius: 18px;
+    backdrop-filter: blur(24px) saturate(1.35);
+    -webkit-backdrop-filter: blur(24px) saturate(1.35);
+    pointer-events: auto;
+    transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), background 0.25s, border-color 0.25s;
+  }
+  .dock-pill.hidden-slide { transform: translateY(112px); }
+  .dock-pill.theme-glass_dark {
+    background: rgba(22, 24, 32, 0.70);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    color: #f8fafc;
+  }
+  .dock-pill.theme-glass_light {
+    background: rgba(244, 247, 252, 0.78);
+    border: 1px solid rgba(15, 23, 42, 0.14);
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+    color: #0f172a;
+  }
+  .dock-pill.theme-monolith_dark {
+    background: rgba(12, 12, 14, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.62);
+    color: #f8fafc;
+  }
+  .dock-pill.theme-monolith_light {
+    background: rgba(252, 252, 253, 0.96);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    box-shadow: 0 12px 26px rgba(15, 23, 42, 0.16);
+    color: #0f172a;
+  }
+
+  /* Astradock-style Separate Blocks (3 distinct glass capsules) */
+  .dock-pill.separate-blocks {
+    background: transparent !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    padding: 0;
+    gap: 10px;
+  }
+  .zone-block {
+    display: flex;
+    align-items: flex-end;
+    height: 54px;
+    border-radius: 16px;
+    transition: background 0.2s, border-color 0.2s, padding 0.2s;
+  }
+  .dock-pill.separate-blocks .zone-block {
+    height: 68px;
+    padding: 6px 10px;
+    background: rgba(22, 24, 32, 0.76);
+    border: 1px solid rgba(255, 255, 255, 0.17);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+  }
+  .dock-pill.separate-blocks.theme-glass_light .zone-block,
+  .dock-pill.separate-blocks.theme-monolith_light .zone-block {
+    background: rgba(248, 250, 252, 0.86);
+    border-color: rgba(15, 23, 42, 0.14);
+  }
+  .dock-pill.separate-blocks .dock-divider { display: none; }
+
+  .dock-icons {
+    display: flex;
+    align-items: flex-end;
+    height: 54px;
+  }
+  .dock-slot {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    margin: 0 4px;
+    cursor: grab;
+  }
+  .dock-slot.dragging { opacity: 0.78; cursor: grabbing; }
+  .dock-icon-box {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
+    will-change: width, height, transform;
+  }
+  .dock-icon-box svg { width: 62%; height: 62%; }
+  .badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: #ef4444;
+    color: #fff;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 15px;
+    text-align: center;
+  }
+  .run-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    margin-top: 4px;
+    background: currentColor;
+    opacity: 0;
+    transition: opacity 0.18s ease, width 0.18s ease;
+  }
+  .run-dot.on { opacity: 0.92; }
+  .run-dot.focused {
+    width: 10px;
+    border-radius: 999px;
+    background: #38bdf8;
+    opacity: 1;
+  }
+
+  .dock-divider {
+    width: 1px;
+    height: 32px;
+    align-self: center;
+    margin: 0 8px 2px 8px;
+    background: currentColor;
+    opacity: 0.18;
+  }
+
+  /* 2-line DirectWrite-style Widgets */
+  .widget-tile {
+    height: 54px;
+    padding: 0 8px;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.15s ease;
+  }
+  .widget-tile:hover { background: rgba(255, 255, 255, 0.10); }
+  .theme-glass_light .widget-tile:hover,
+  .theme-monolith_light .widget-tile:hover { background: rgba(15, 23, 42, 0.08); }
+  .w-primary { font-size: 12px; font-weight: 650; line-height: 1.2; white-space: nowrap; }
+  .w-secondary { font-size: 9.5px; opacity: 0.68; line-height: 1.2; margin-top: 2px; white-space: nowrap; }
+
+  /* Controls Bar */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 16px;
+    border-radius: var(--radius);
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.1));
+    font-size: 12px;
+  }
+  .ctrl-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .ctrl-label { color: var(--muted-foreground, #94a3b8); font-size: 11.5px; }
+  .chip {
+    border: 1px solid var(--border, rgba(255,255,255,0.14));
+    background: var(--secondary, rgba(255,255,255,0.06));
+    color: var(--foreground, #eef2ff);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .chip.active {
+    background: var(--primary, #38bdf8);
+    color: var(--primary-foreground, #090d1b);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .range-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  input[type="range"] { width: 76px; accent-color: var(--primary, #38bdf8); }
+
+  /* Status Cards */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+  }
+  .card {
+    padding: 13px 16px;
+    border-radius: var(--radius);
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.1));
+  }
+  .card-title {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted-foreground, #94a3b8);
+    margin: 0 0 5px 0;
+  }
+  .card-val {
+    font-size: 15px;
+    font-weight: 650;
+    margin: 0 0 4px 0;
+    color: var(--foreground, #eef2ff);
+  }
+  .card-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #94a3b8);
+    margin: 0;
+    line-height: 1.45;
+  }
+  .ok { color: var(--success, #34d399); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="showcase">
+  <div class="stage" id="stage">
+    <div class="stage-hud">
+      <div class="hud-pill">
+        <span class="hud-dot" id="cpuDot"></span>
+        <span id="cpuStatus">Settled · 0% Idle CPU</span>
+      </div>
+      <div class="hud-pill" id="monitorBadge">Display 1 · 2560×1440 · v1.0.0</div>
+    </div>
+
+    <div class="stage-toast" id="stageToast"></div>
+    <div class="sim-windows" id="simWindows"></div>
+
+    <div class="search-modal" id="searchModal">
+      <input class="search-input" id="searchInput" placeholder="搜索应用、已打开窗口或系统指令 (如 term / lock)..." autocomplete="off">
+      <div class="search-list" id="searchList"></div>
+    </div>
+
+    <div class="fullscreen-banner" id="fsBanner">
+      <strong>Fullscreen Game Active (QUNS_RUNNING_D3D_FULL_SCREEN)</strong>
+      <span>Dock 已自动滑出让位 · 再次点击“全屏避让”恢复</span>
+    </div>
+
+    <div class="dwm-preview" id="dwmPreview">
+      <div class="dwm-preview-head">
+        <span id="dwmTitle">Window</span>
+        <span class="dwm-preview-tag">DWM Live</span>
+      </div>
+      <div class="dwm-thumb" id="dwmThumb"></div>
+    </div>
+
+    <div class="dock-tooltip" id="tooltip"></div>
+
+    <div class="ctx-menu" id="ctxMenu">
+      <button class="ctx-btn" data-act="open" id="ctxOpen">Open / Focus</button>
+      <button class="ctx-btn" data-act="pin" id="ctxPin">Unpin from Dock</button>
+      <button class="ctx-btn" data-act="close" id="ctxClose">Close Window</button>
+      <div class="ctx-sep" id="ctxItemSep"></div>
+      <button class="ctx-btn" data-act="theme">Switch Theme Preset</button>
+      <button class="ctx-btn" data-act="blocks" id="ctxBlocks">Separate Capsule Blocks</button>
+      <button class="ctx-btn" data-act="autohide" id="ctxAutoHide">Auto-Hide Dock</button>
+      <button class="ctx-btn" data-act="autostart" id="ctxAutoStart">Start with Windows</button>
+    </div>
+
+    <div class="dock-layer">
+      <div class="dock-pill theme-glass_dark" id="dockPill">
+        <!-- Left Zone: System Monitor -->
+        <div class="zone-block" id="leftZone">
+          <div class="widget-tile" id="wSysmon" title="点击打开任务管理器 (GetSystemTimes + GlobalMemoryStatusEx)">
+            <div class="w-primary" id="sysCpu">CPU 14%</div>
+            <div class="w-secondary" id="sysRam">RAM 52%</div>
+          </div>
+        </div>
+
+        <div class="dock-divider"></div>
+
+        <!-- Center Zone: Magnified App Icons -->
+        <div class="zone-block" id="centerZone">
+          <div class="dock-icons" id="dockIcons"></div>
+        </div>
+
+        <div class="dock-divider"></div>
+
+        <!-- Right Zone: Media + Volume + Local Clock -->
+        <div class="zone-block" id="rightZone">
+          <div class="widget-tile" id="wMedia" title="WinRT SMTC 实时曲目 · 点击发送 VK_MEDIA_PLAY_PAUSE">
+            <div class="w-primary" id="mediaLabel">⏸ 夜曲 (Noctur…</div>
+            <div class="w-secondary" id="mediaArtist">周杰伦 Jay Chou</div>
+          </div>
+          <div class="widget-tile" id="wVol" title="点击静音 · 滚轮调节系统音量">
+            <div class="w-primary" id="volLabel">Vol 68%</div>
+            <div class="w-secondary">Scroll</div>
+          </div>
+          <div class="widget-tile" id="wClock" title="Windows GetLocalTime 本地时钟">
+            <div class="w-primary" id="clockTime">16:48</div>
+            <div class="w-secondary" id="clockDate">Mon 21</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <div class="ctrl-group" id="themeBtns">
+      <span class="ctrl-label">主题:</span>
+      <button class="chip active" data-theme="glass_dark">Glass Dark</button>
+      <button class="chip" data-theme="glass_light">Glass Light</button>
+      <button class="chip" data-theme="monolith_dark">Monolith Dark</button>
+      <button class="chip" data-theme="monolith_light">Monolith Light</button>
+    </div>
+    <div class="ctrl-group">
+      <button class="chip" id="btnBlocks">独立胶囊分块</button>
+      <button class="chip" id="btnSearch">快速搜索 Alt+Space</button>
+      <button class="chip" id="btnMonitor">切换显示器</button>
+      <button class="chip" id="btnDrop">+ 拖入固定</button>
+      <button class="chip" id="btnFs">全屏避让</button>
+      <label class="range-wrap">
+        <span>放大</span>
+        <input type="range" id="scaleRange" min="1.0" max="1.8" step="0.05" value="1.65">
+        <span id="scaleVal">1.65×</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="metrics-grid">
+    <div class="card">
+      <p class="card-title">v1.0.0 原生渲染 &amp; SMTC</p>
+      <p class="card-val">DComp + WinRT SMTC</p>
+      <p class="card-sub">零 WebView 原生三区玻璃与独立胶囊；后台 MTA 线程实时读取歌名/歌手、CPU/RAM 与本地时钟。</p>
+    </div>
+    <div class="card">
+      <p class="card-title">效率与多屏集成</p>
+      <p class="card-val">Alt+Space · 多屏跟随</p>
+      <p class="card-sub">0ms 预创建原生模糊启动器、Ctrl+Alt+B 热键、拖入固定、滚轮音量、多屏动态 SwapChain 重建。</p>
+    </div>
+    <div class="card">
+      <p class="card-title">安全边界 &amp; 便携交付</p>
+      <p class="card-val"><span class="ok">v1.0.0 Ready</span></p>
+      <p class="card-sub">核心 100% Safe Rust + Watchdog 任务栏崩溃守护；附 PowerShell 一键构建与 GitHub Actions 打包。</p>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const BASE_SIZE = 44;
+  const SIGMA = 88;
+  const STIFFNESS = 280;
+  const DAMPING = 26;
+
+  let maxScale = 1.65;
+  let pointerX = null;
+  let hoveredIdx = null;
+  let draggingIdx = null;
+  let dragStartX = 0;
+  let isDragging = false;
+  let ctxTargetIdx = null;
+  let zCounter = 10;
+  let playing = true;
+  let activeMonitor = 1;
+  let vol = 68;
+  let muted = false;
+  let autoHide = false;
+  let autoStart = false;
+  const themes = ["glass_dark", "glass_light", "monolith_dark", "monolith_light"];
+  let currentTheme = "glass_dark";
+
+  const apps = [
+    {
+      id: "explorer", name: "File Explorer", pinned: true, running: true, focused: false, minimized: false, badge: 0,
+      bg: "linear-gradient(145deg, #f59e0b, #d97706)",
+      preview: "C:\\Users\\dev\\windows11-dock\n├─ dist/dock-app.exe\n├─ dist/dock-watchdog.exe\n└─ dist/config.toml",
+      pos: { left: 16, top: 8 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 012-2h4.2l2 2H19a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" fill="#fff" fill-opacity=".95"/></svg>'
+    },
+    {
+      id: "terminal", name: "Windows Terminal", pinned: true, running: true, focused: true, minimized: false, badge: 0,
+      bg: "linear-gradient(145deg, #1e293b, #0f172a)",
+      preview: "PS> .\\scripts\\build-windows.ps1\n[1/3] cargo test --workspace ... ok\n[2/3] cargo build --release ... ok\n[3/3] Staged dist\\dock-app.exe",
+      pos: { left: 206, top: 22 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><path d="M4 6l6 6-6 6M12 18h8" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    },
+    {
+      id: "edge", name: "Microsoft Edge", pinned: true, running: false, focused: false, minimized: false, badge: 2,
+      bg: "linear-gradient(145deg, #06b6d4, #2563eb)",
+      preview: "Windows 11 Dock (M3 Release)\nNative DirectComposition + Direct2D\nZero WebView · 0% Idle CPU",
+      pos: { left: 112, top: 14 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8" stroke="#fff" stroke-width="2.4"/><path d="M7 14c1.5 2.4 5.5 3.2 8.5 1.2 1.8-1.2 2.4-3.4 1.2-5.1-1.3-1.8-4.5-1.6-6.2.4" stroke="#a5f3fc" stroke-width="2.2" stroke-linecap="round"/></svg>'
+    },
+    {
+      id: "vscode", name: "VS Code", pinned: true, running: true, focused: false, minimized: true, badge: 0,
+      bg: "linear-gradient(145deg, #3b82f6, #1d4ed8)",
+      preview: "crates/dock-core/src/search.rs\npub fn search_dock(query: &str,\n  state: &DockState, limit: usize)",
+      pos: { left: 318, top: 10 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><path d="M16.5 4l3.5 1.8v12.4L16.5 20 7 12l9.5-8zM7 12l-3-2.5v5L7 12z" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>'
+    },
+    {
+      id: "settings", name: "Windows Settings", pinned: true, running: false, focused: false, minimized: false, badge: 0,
+      bg: "linear-gradient(145deg, #64748b, #334155)",
+      preview: "HKCU\\...\\Run\\Windows11Dock\nTheme: Glass Dark · Auto-Hide: Off\nWatchdog: Active",
+      pos: { left: 250, top: 18 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" stroke="#fff" stroke-width="2.2"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>'
+    }
+  ];
+
+  let springs = apps.map(() => ({ scale: 1, vScale: 0, bounce: 0, vBounce: 0 }));
+
+  const stage = document.getElementById("stage");
+  const stageToast = document.getElementById("stageToast");
+  const dockPill = document.getElementById("dockPill");
+  const dockIcons = document.getElementById("dockIcons");
+  const simWindows = document.getElementById("simWindows");
+  const tooltip = document.getElementById("tooltip");
+  const dwmPreview = document.getElementById("dwmPreview");
+  const dwmTitle = document.getElementById("dwmTitle");
+  const dwmThumb = document.getElementById("dwmThumb");
+  const ctxMenu = document.getElementById("ctxMenu");
+  const searchModal = document.getElementById("searchModal");
+  const searchInput = document.getElementById("searchInput");
+  const searchList = document.getElementById("searchList");
+  const cpuDot = document.getElementById("cpuDot");
+  const cpuStatus = document.getElementById("cpuStatus");
+
+  let rafId = null;
+  let lastTs = performance.now();
+  let toastTimer = null;
+
+  function showToast(msg) {
+    stageToast.textContent = msg;
+    stageToast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => stageToast.classList.remove("show"), 2000);
+  }
+
+  function applyTheme(theme) {
+    currentTheme = theme;
+    document.querySelectorAll("#themeBtns .chip").forEach((b) =>
+      b.classList.toggle("active", b.dataset.theme === theme)
+    );
+    dockPill.classList.remove("theme-glass_dark", "theme-glass_light", "theme-monolith_dark", "theme-monolith_light");
+    dockPill.classList.add("theme-" + theme);
+    stage.classList.toggle("light-wall", theme.endsWith("_light"));
+  }
+
+  function renderDockDom() {
+    dockIcons.innerHTML = "";
+    apps.forEach((app, idx) => {
+      const slot = document.createElement("div");
+      slot.className = "dock-slot" + (draggingIdx === idx && isDragging ? " dragging" : "");
+
+      const box = document.createElement("div");
+      box.className = "dock-icon-box";
+      box.style.background = app.bg;
+      box.innerHTML = app.svg + (app.badge > 0 ? `<span class="badge">${app.badge}</span>` : "");
+
+      const dot = document.createElement("div");
+      dot.className = "run-dot" + (app.running ? " on" : "") + (app.focused && !app.minimized ? " focused" : "");
+
+      slot.appendChild(box);
+      slot.appendChild(dot);
+
+      slot.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        closeCtx();
+        draggingIdx = idx;
+        dragStartX = e.clientX;
+        isDragging = false;
+      });
+      slot.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openCtx(idx, e.clientX, e.clientY);
+      });
+      dockIcons.appendChild(slot);
+    });
+    renderSimWindows();
+    scheduleFrame();
+  }
+
+  function renderSimWindows() {
+    simWindows.innerHTML = "";
+    apps.forEach((app, idx) => {
+      if (!app.running) return;
+      const win = document.createElement("div");
+      win.className = "sim-win" + (app.focused ? " focused" : "") + (app.minimized ? " minimized" : "");
+      win.style.left = app.pos.left + "px";
+      win.style.top = app.pos.top + "px";
+      win.style.zIndex = app.focused ? ++zCounter : 5;
+      win.innerHTML = `
+        <div class="sim-win-bar">
+          <span>${app.name}</span>
+          <div class="sim-win-btns">
+            <button class="sim-win-btn" data-wact="min">—</button>
+            <button class="sim-win-btn" data-wact="close">×</button>
+          </div>
+        </div>
+        <div class="sim-win-body">${app.preview.replace(/\n/g, "<br>")}</div>
+      `;
+      win.addEventListener("pointerdown", () => focusApp(idx));
+      win.querySelector('[data-wact="min"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        app.minimized = true;
+        app.focused = false;
+        renderDockDom();
+      });
+      win.querySelector('[data-wact="close"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        app.running = false;
+        app.focused = false;
+        app.minimized = false;
+        renderDockDom();
+      });
+      simWindows.appendChild(win);
+    });
+  }
+
+  function focusApp(idx) {
+    const app = apps[idx];
+    if (!app) return;
+    if (!app.running) {
+      app.running = true;
+      app.minimized = false;
+      app.badge = 0;
+      springs[idx].vBounce = -380;
+    } else if (app.focused && !app.minimized) {
+      app.minimized = true;
+      app.focused = false;
+      renderDockDom();
+      return;
+    } else {
+      app.minimized = false;
+    }
+    apps.forEach((a, i) => (a.focused = i === idx));
+    renderDockDom();
+  }
+
+  function updateHoverOverlays() {
+    if (hoveredIdx === null || isDragging || ctxMenu.classList.contains("open") || searchModal.classList.contains("open")) {
+      tooltip.classList.remove("show");
+      dwmPreview.classList.remove("show");
+      return;
+    }
+    const app = apps[hoveredIdx];
+    const slotEl = dockIcons.children[hoveredIdx];
+    if (!app || !slotEl) return;
+    const stageRect = stage.getBoundingClientRect();
+    const boxRect = slotEl.querySelector(".dock-icon-box").getBoundingClientRect();
+    const centerX = boxRect.left + boxRect.width * 0.5 - stageRect.left;
+
+    if (app.running) {
+      tooltip.classList.remove("show");
+      dwmTitle.textContent = app.name;
+      dwmThumb.innerHTML = app.preview.replace(/\n/g, "<br>");
+      dwmThumb.onclick = () => focusApp(hoveredIdx);
+      dwmPreview.style.left = Math.max(110, Math.min(stageRect.width - 110, centerX)) + "px";
+      dwmPreview.classList.add("show");
+    } else {
+      dwmPreview.classList.remove("show");
+      tooltip.textContent = app.name;
+      tooltip.style.left = centerX + "px";
+      tooltip.style.bottom = (stageRect.bottom - boxRect.top + 8) + "px";
+      tooltip.classList.add("show");
+    }
+  }
+
+  function openCtx(idx, clientX, clientY) {
+    ctxTargetIdx = idx;
+    const hasItem = idx !== null && apps[idx];
+    document.getElementById("ctxOpen").style.display = hasItem ? "flex" : "none";
+    document.getElementById("ctxPin").style.display = hasItem ? "flex" : "none";
+    document.getElementById("ctxClose").style.display = hasItem && apps[idx].running ? "flex" : "none";
+    document.getElementById("ctxItemSep").style.display = hasItem ? "block" : "none";
+    if (hasItem) {
+      document.getElementById("ctxOpen").textContent = apps[idx].running ? "Focus Window" : "Open App";
+      document.getElementById("ctxPin").textContent = apps[idx].pinned ? "Unpin from Dock" : "Pin to Dock";
+    }
+    document.getElementById("ctxBlocks").innerHTML = `<span>Separate Blocks</span><span>${dockPill.classList.contains("separate-blocks") ? "✓" : ""}</span>`;
+    document.getElementById("ctxAutoHide").innerHTML = `<span>Auto-Hide Dock</span><span>${autoHide ? "✓" : ""}</span>`;
+    document.getElementById("ctxAutoStart").innerHTML = `<span>Start with Windows</span><span>${autoStart ? "✓" : ""}</span>`;
+
+    const rect = stage.getBoundingClientRect();
+    ctxMenu.style.left = Math.min(rect.width - 190, Math.max(10, clientX - rect.left)) + "px";
+    ctxMenu.style.top = Math.max(10, clientY - rect.top - 170) + "px";
+    ctxMenu.classList.add("open");
+    updateHoverOverlays();
+  }
+
+  function closeCtx() {
+    ctxMenu.classList.remove("open");
+    ctxTargetIdx = null;
+  }
+
+  dockPill.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    openCtx(null, e.clientX, e.clientY);
+  });
+
+  ctxMenu.addEventListener("click", (e) => {
+    const btn = e.target.closest(".ctx-btn");
+    if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === "open" && ctxTargetIdx !== null) focusApp(ctxTargetIdx);
+    if (act === "pin" && ctxTargetIdx !== null) {
+      apps[ctxTargetIdx].pinned = !apps[ctxTargetIdx].pinned;
+      showToast(apps[ctxTargetIdx].pinned ? "已固定到 Dock 并保存 config.toml" : "已取消固定");
+    }
+    if (act === "close" && ctxTargetIdx !== null) {
+      apps[ctxTargetIdx].running = false;
+      apps[ctxTargetIdx].focused = false;
+      apps[ctxTargetIdx].minimized = false;
+    }
+    if (act === "theme") {
+      const next = themes[(themes.indexOf(currentTheme) + 1) % themes.length];
+      applyTheme(next);
+      showToast("已切换主题：" + next);
+    }
+    if (act === "blocks") {
+      document.getElementById("btnBlocks").click();
+    }
+    if (act === "autohide") {
+      autoHide = !autoHide;
+      showToast(autoHide ? "Auto-Hide 已启用（底部边缘触发）" : "Auto-Hide 已关闭");
+    }
+    if (act === "autostart") {
+      autoStart = !autoStart;
+      showToast(autoStart ? "已写入 HKCU\\...\\Run 开机自启" : "已移除开机自启项");
+    }
+    closeCtx();
+    renderDockDom();
+  });
+
+  // Widget interactions
+  document.getElementById("wSysmon").addEventListener("click", () => {
+    showToast("WidgetAction::RunCommand(\"taskmgr.exe\")");
+  });
+  document.getElementById("wMedia").addEventListener("click", () => {
+    playing = !playing;
+    document.getElementById("mediaLabel").textContent = playing ? "⏸ 夜曲 (Noctur…" : "▶ 夜曲 (Noctur…";
+    showToast(playing ? "SMTC Playing · VK_MEDIA_PLAY_PAUSE" : "SMTC Paused · VK_MEDIA_PLAY_PAUSE");
+  });
+  document.getElementById("btnMonitor").addEventListener("click", (e) => {
+    activeMonitor = activeMonitor === 1 ? 2 : 1;
+    const badge = document.getElementById("monitorBadge");
+    badge.textContent = activeMonitor === 1
+      ? "Display 1 · 2560×1440 · v1.0.0"
+      : "Display 2 · 1920×1080 · FollowCursor";
+    e.target.classList.toggle("active", activeMonitor === 2);
+    showToast(`FollowCursor: 已切换至 Display ${activeMonitor} 并执行 DCompRenderer::resize()`);
+  });
+  const wVol = document.getElementById("wVol");
+  const volLabel = document.getElementById("volLabel");
+  function refreshVol() {
+    volLabel.textContent = muted ? "Muted" : `Vol ${vol}%`;
+  }
+  wVol.addEventListener("click", () => {
+    muted = !muted;
+    refreshVol();
+    showToast("SendInput(VK_VOLUME_MUTE)");
+  });
+  wVol.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    muted = false;
+    vol = Math.max(0, Math.min(100, vol + (e.deltaY < 0 ? 4 : -4)));
+    refreshVol();
+    showToast(e.deltaY < 0 ? `音量 + (${vol}%)` : `音量 - (${vol}%)`);
+  }, { passive: false });
+
+  // Pointer magnification & drag reorder
+  dockIcons.addEventListener("pointermove", (e) => {
+    const rect = dockIcons.getBoundingClientRect();
+    pointerX = e.clientX - rect.left;
+    let best = null;
+    let bestDist = Infinity;
+    Array.from(dockIcons.children).forEach((el, i) => {
+      const r = el.getBoundingClientRect();
+      const d = Math.abs(e.clientX - (r.left + r.width * 0.5));
+      if (d < r.width * 0.68 && d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    });
+    hoveredIdx = best;
+
+    if (draggingIdx !== null) {
+      if (!isDragging && Math.abs(e.clientX - dragStartX) > 8) {
+        isDragging = true;
+        renderDockDom();
+      }
+      if (isDragging && best !== null && best !== draggingIdx) {
+        const [movedApp] = apps.splice(draggingIdx, 1);
+        apps.splice(best, 0, movedApp);
+        const [movedSp] = springs.splice(draggingIdx, 1);
+        springs.splice(best, 0, movedSp);
+        draggingIdx = best;
+        renderDockDom();
+      }
+    }
+    scheduleFrame();
+  });
+
+  dockIcons.addEventListener("pointerleave", () => {
+    if (!isDragging) {
+      pointerX = null;
+      hoveredIdx = null;
+      updateHoverOverlays();
+      scheduleFrame();
+    }
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (draggingIdx !== null) {
+      const clicked = !isDragging ? draggingIdx : null;
+      draggingIdx = null;
+      isDragging = false;
+      if (clicked !== null) focusApp(clicked);
+      else {
+        showToast("图标顺序已保存到 config.toml");
+        renderDockDom();
+      }
+    }
+  });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (!ctxMenu.contains(e.target)) closeCtx();
+    if (!searchModal.contains(e.target) && e.target.id !== "btnSearch") {
+      searchModal.classList.remove("open");
+      document.getElementById("btnSearch").classList.remove("active");
+    }
+  });
+
+  function stepPhysics(now) {
+    const dt = Math.min(0.04, Math.max(0.001, (now - lastTs) / 1000));
+    lastTs = now;
+    let animating = false;
+    const stride = BASE_SIZE + 8;
+    const twoSigmaSq = 2 * SIGMA * SIGMA;
+
+    springs.forEach((sp, i) => {
+      let targetScale = 1.0;
+      if (pointerX !== null) {
+        const baseCenter = i * stride + BASE_SIZE * 0.5;
+        const dist = pointerX - baseCenter;
+        targetScale = 1.0 + (maxScale - 1.0) * Math.exp((-dist * dist) / twoSigmaSq);
+      }
+      const fScale = -STIFFNESS * (sp.scale - targetScale) - DAMPING * sp.vScale;
+      sp.vScale += fScale * dt;
+      sp.scale += sp.vScale * dt;
+      if (Math.abs(sp.scale - targetScale) < 0.002 && Math.abs(sp.vScale) < 0.01) {
+        sp.scale = targetScale;
+        sp.vScale = 0;
+      } else {
+        animating = true;
+      }
+
+      const fBounce = -220 * sp.bounce - 14 * sp.vBounce;
+      sp.vBounce += fBounce * dt;
+      sp.bounce += sp.vBounce * dt;
+      if (Math.abs(sp.bounce) < 0.15 && Math.abs(sp.vBounce) < 0.5) {
+        sp.bounce = 0;
+        sp.vBounce = 0;
+      } else {
+        animating = true;
+      }
+
+      const slotEl = dockIcons.children[i];
+      if (slotEl) {
+        const box = slotEl.querySelector(".dock-icon-box");
+        const sz = BASE_SIZE * sp.scale;
+        box.style.width = sz.toFixed(2) + "px";
+        box.style.height = sz.toFixed(2) + "px";
+        box.style.borderRadius = (sz * 0.22).toFixed(2) + "px";
+        box.style.transform = `translateY(${Math.min(0, sp.bounce).toFixed(2)}px)`;
+      }
+    });
+
+    updateHoverOverlays();
+
+    if (animating) {
+      cpuDot.classList.add("active");
+      cpuStatus.textContent = "Animating · Spring1D (120Hz)";
+      rafId = requestAnimationFrame(stepPhysics);
+    } else {
+      cpuDot.classList.remove("active");
+      cpuStatus.textContent = "Settled · 0% Idle CPU";
+      rafId = null;
+    }
+  }
+
+  function scheduleFrame() {
+    if (rafId === null) {
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(stepPhysics);
+    }
+  }
+
+  // Fuzzy Search (mirrors dock-core::search)
+  const sysCmds = [
+    { title: "Lock PC", sub: "Command · Lock Windows session", run: () => showToast("SystemCommand: Lock PC") },
+    { title: "Toggle Separate Blocks", sub: "Command · Switch dock layout", run: () => document.getElementById("btnBlocks").click() },
+    { title: "Switch Dock Theme", sub: "Command · Cycle glass themes", run: () => applyTheme(themes[(themes.indexOf(currentTheme) + 1) % themes.length]) }
+  ];
+
+  function renderSearch(q) {
+    const needle = q.trim().toLowerCase();
+    const rows = [];
+    apps.forEach((a, idx) => {
+      if (!needle || a.name.toLowerCase().includes(needle)) {
+        rows.push({
+          title: a.name,
+          sub: a.running ? "Open Window" : "Pinned App",
+          run: () => focusApp(idx)
+        });
+      }
+    });
+    sysCmds.forEach((c) => {
+      if (!needle || c.title.toLowerCase().includes(needle) || c.sub.toLowerCase().includes(needle)) {
+        rows.push(c);
+      }
+    });
+    searchList.innerHTML = "";
+    rows.slice(0, 6).forEach((r, i) => {
+      const el = document.createElement("div");
+      el.className = "search-row" + (i === 0 ? " first" : "");
+      el.innerHTML = `<span>${r.title}</span><span class="search-sub">${r.sub}</span>`;
+      el.addEventListener("click", () => {
+        r.run();
+        searchModal.classList.remove("open");
+        document.getElementById("btnSearch").classList.remove("active");
+      });
+      searchList.appendChild(el);
+    });
+  }
+
+  searchInput.addEventListener("input", () => renderSearch(searchInput.value));
+  document.getElementById("btnSearch").addEventListener("click", (e) => {
+    const on = !searchModal.classList.contains("open");
+    searchModal.classList.toggle("open", on);
+    e.target.classList.toggle("active", on);
+    if (on) {
+      searchInput.value = "";
+      renderSearch("");
+      searchInput.focus();
+      updateHoverOverlays();
+    }
+  });
+
+  // Simulate WM_DROPFILES pinning a new app
+  let dropped = false;
+  document.getElementById("btnDrop").addEventListener("click", () => {
+    if (dropped) {
+      showToast("Spotify.lnk 已固定在 Dock 上");
+      return;
+    }
+    dropped = true;
+    apps.push({
+      id: "spotify", name: "Spotify", pinned: true, running: false, focused: false, minimized: false, badge: 0,
+      bg: "linear-gradient(145deg, #10b981, #059669)",
+      preview: "Spotify Desktop\nWM_DROPFILES · Pinned & Saved\nNow Playing Ready",
+      pos: { left: 156, top: 28 },
+      svg: '<svg viewBox="0 0 24 24" fill="none"><path d="M9 18V6l11-2v12" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" fill="#fff"/><circle cx="17.5" cy="16" r="2.5" fill="#fff"/></svg>'
+    });
+    springs.push({ scale: 1, vScale: 0, bounce: 0, vBounce: -340 });
+    renderDockDom();
+    showToast("WM_DROPFILES: 已拖入固定 Spotify.lnk");
+  });
+
+  document.getElementById("themeBtns").addEventListener("click", (e) => {
+    if (e.target.dataset.theme) applyTheme(e.target.dataset.theme);
+  });
+  document.getElementById("btnBlocks").addEventListener("click", (e) => {
+    e.target.classList.toggle("active");
+    dockPill.classList.toggle("separate-blocks");
+  });
+  document.getElementById("btnFs").addEventListener("click", (e) => {
+    const on = e.target.classList.toggle("active");
+    document.getElementById("fsBanner").classList.toggle("on", on);
+    dockPill.classList.toggle("hidden-slide", on);
+    if (on) { hoveredIdx = null; updateHoverOverlays(); }
+  });
+
+  const scaleRange = document.getElementById("scaleRange");
+  const scaleVal = document.getElementById("scaleVal");
+  scaleRange.addEventListener("input", () => {
+    maxScale = parseFloat(scaleRange.value);
+    scaleVal.textContent = maxScale.toFixed(2) + "×";
+    scheduleFrame();
+  });
+
+  function updateClockAndMetrics() {
+    const d = new Date();
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    document.getElementById("clockTime").textContent =
+      `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    document.getElementById("clockDate").textContent = `${days[d.getDay()]} ${String(d.getDate()).padStart(2, "0")}`;
+    const cpu = 11 + (d.getSeconds() % 7);
+    const ram = 51 + (d.getSeconds() % 3);
+    document.getElementById("sysCpu").textContent = `CPU ${cpu}%`;
+    document.getElementById("sysRam").textContent = `RAM ${ram}%`;
+  }
+  updateClockAndMetrics();
+  setInterval(updateClockAndMetrics, 2000);
+
+  renderDockDom();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+# Windows 11 Dock 示例配置
+# 复制为 config.toml 并放置到程序目录（右键 Dock -> Edit config.toml 可直接编辑）
+
+[dock]
+position = "bottom"               # bottom | left | right | top
+multi_monitor_mode = "follow_cursor" # follow_cursor | primary_only
+hide_native_taskbar = true        # 启动时隐藏 Windows 11 原生任务栏（崩溃由 dock-watchdog 自动恢复）
+reserve_work_area = true          # 非自动隐藏模式下通过 SHAppBarMessage 保留底部工作区，防止最大化窗口被挡住
+auto_hide = false            # 靠近屏幕底边自动滑出，移开自动隐藏
+hide_on_fullscreen = true    # 全屏游戏/视频自动让位
+start_with_windows = false   # 是否写入 HKCU\...\Run 开机自启
+icon_size = 48.0             # 默认图标尺寸（逻辑像素）
+icon_spacing = 10.0          # 图标间距
+padding_x = 14.0             # Dock 左右内边距
+padding_y = 8.0              # Dock 上下内边距
+bottom_margin = 10.0         # 距离屏幕底部的悬浮间距
+corner_radius = 18.0         # 玻璃底座圆角半径
+
+[magnification]
+enabled = true
+max_scale = 1.65             # 悬停最大放大倍率
+sigma = 88.0                 # 高斯影响半径（越大联动范围越宽）
+spring_stiffness = 280.0     # 弹簧刚度
+spring_damping = 26.0        # 弹簧阻尼
+
+[appearance]
+theme = "glass_dark"         # glass_dark | glass_light | monolith_dark | monolith_light
+acrylic_backdrop = true      # Windows 11 原生硬件 Acrylic 实时毛玻璃模糊（无需 TranslucentTB）
+separate_blocks = false      # 是否启用 Astradock 风格独立胶囊分块模式
+background_opacity = 0.72    # 背景不透明度 (0.0 - 1.0)
+border_opacity = 0.18        # 玻璃高光描边不透明度
+show_running_indicator = true
+
+[[pinned_apps]]
+id = "explorer"
+name = "File Explorer"
+executable = "C:\\Windows\\explorer.exe"
+
+[[pinned_apps]]
+id = "terminal"
+name = "Windows Terminal"
+executable = "wt.exe"
+
+[[pinned_apps]]
+id = "edge"
+name = "Microsoft Edge"
+executable = "msedge.exe"
+
+[widgets]
+left = ["sysmon"]
+right = ["media", "volume", "clock"]
+

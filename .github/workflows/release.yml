@@ -1,0 +1,43 @@
+name: Windows 11 Release Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Workspace Unit Tests
+        run: cargo test --workspace
+
+      - name: Build Release Binaries (dock-app + dock-watchdog)
+        run: cargo build --release --bin dock-app --bin dock-watchdog
+
+      - name: Package Windows 11 Portable Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/dock-app.exe dist/
+          Copy-Item target/release/dock-watchdog.exe dist/
+          Copy-Item config.example.toml dist/config.toml
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath windows11-dock-x86_64-windows.zip -Force
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows11-dock-x86_64-windows
+          path: windows11-dock-x86_64-windows.zip

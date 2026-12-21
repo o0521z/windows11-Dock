@@ -1,0 +1,582 @@
+use crate::config::{DockConfig, PinnedAppConfig};
+use serde::{Deserialize, Serialize};
+
+/// Snapshot of a top-level Windows application window reported by `dock-win32`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub process_id: u32,
+    pub title: String,
+    pub executable_path: String,
+    pub is_foreground: bool,
+    pub is_minimized: bool,
+}
+
+/// Unified dock icon item (either pinned, dynamically running, or both).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockItem {
+    pub id: String,
+    pub name: String,
+    pub executable: String,
+    pub pinned: bool,
+    pub windows: Vec<WindowInfo>,
+    pub unread_badge: Option<u32>,
+}
+
+impl DockItem {
+    pub fn is_running(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.windows.iter().any(|w| w.is_foreground)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockVisibility {
+    Visible,
+    AutoHidden,
+    FullscreenHidden,
+    ManuallyHidden,
+}
+
+/// Active pointer drag state for reordering pinned icons on the dock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragState {
+    pub item_index: usize,
+    pub start_x: f32,
+    pub current_x: f32,
+    pub is_dragging: bool,
+}
+
+/// Active DWM live thumbnail preview state for a hovered running application.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoverPreviewState {
+    pub item_index: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub windows: Vec<WindowInfo>,
+}
+
+/// Actions returned from the native right-click context menu on a dock icon or dock bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    OpenOrFocus,
+    TogglePin,
+    CloseAllWindows,
+    CycleTheme,
+    ToggleSeparateBlocks,
+    ToggleAutoHide,
+    ToggleNativeTaskbar,
+    ToggleStartWithWindows,
+    OpenConfigFile,
+    QuitDock,
+}
+
+/// Platform-agnostic events fed into `DockState::apply`.
+#[derive(Debug, Clone)]
+pub enum DockEvent {
+    PointerMoved { x: f32, y: f32 },
+    PointerLeft,
+    PointerDown { item_index: usize, x: f32 },
+    PointerUp,
+    WindowsSynced(Vec<WindowInfo>),
+    FullscreenChanged(bool),
+    EdgeRevealTriggered(bool),
+    ToggleManualHide,
+    HoveredItemChanged {
+        item_index: Option<usize>,
+        anchor_x: f32,
+        anchor_y: f32,
+    },
+    ReorderPinned { from: usize, to: usize },
+    PinApp(PinnedAppConfig),
+    PinDroppedFile { path: String },
+    UnpinApp { id: String },
+}
+
+/// Core pure-Rust Dock state machine.
+#[derive(Debug, Clone)]
+pub struct DockState {
+    pub config: DockConfig,
+    pub items: Vec<DockItem>,
+    pub pointer_pos: Option<(f32, f32)>,
+    pub hovered_item: Option<usize>,
+    pub hover_preview: Option<HoverPreviewState>,
+    pub drag: Option<DragState>,
+    pub visibility: DockVisibility,
+    pub fullscreen_active: bool,
+    pub edge_revealed: bool,
+    pub manually_hidden: bool,
+}
+
+impl DockState {
+    pub const DRAG_THRESHOLD_PX: f32 = 8.0;
+
+    pub fn new(config: DockConfig) -> Self {
+        let items = config
+            .pinned_apps
+            .iter()
+            .map(|p| DockItem {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                executable: p.executable.clone(),
+                pinned: true,
+                windows: Vec::new(),
+                unread_badge: None,
+            })
+            .collect();
+
+        let visibility = if config.dock.auto_hide {
+            DockVisibility::AutoHidden
+        } else {
+            DockVisibility::Visible
+        };
+
+        Self {
+            config,
+            items,
+            pointer_pos: None,
+            hovered_item: None,
+            hover_preview: None,
+            drag: None,
+            visibility,
+            fullscreen_active: false,
+            edge_revealed: false,
+            manually_hidden: false,
+        }
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.items.iter().filter(|i| i.pinned).count()
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.visibility != DockVisibility::Visible
+    }
+
+    /// Reduces an incoming event into state transitions. Returns `true` if redraw is needed.
+    pub fn apply(&mut self, event: DockEvent) -> bool {
+        match event {
+            DockEvent::PointerMoved { x, y } => {
+                self.pointer_pos = Some((x, y));
+                if let Some(drag) = &mut self.drag {
+                    drag.current_x = x;
+                    if !drag.is_dragging && (x - drag.start_x).abs() >= Self::DRAG_THRESHOLD_PX {
+                        drag.is_dragging = true;
+                        self.hover_preview = None;
+                    }
+                }
+                true
+            }
+            DockEvent::PointerLeft => {
+                let had_pointer = self.pointer_pos.take().is_some();
+                let had_hover = self.hovered_item.take().is_some();
+                let had_preview = self.hover_preview.take().is_some();
+                let had_drag = self.drag.take().is_some();
+                let changed = had_pointer || had_hover || had_preview || had_drag;
+                self.recompute_visibility();
+                changed
+            }
+            DockEvent::PointerDown { item_index, x } => {
+                if item_index < self.pinned_count() {
+                    self.drag = Some(DragState {
+                        item_index,
+                        start_x: x,
+                        current_x: x,
+                        is_dragging: false,
+                    });
+                }
+                false
+            }
+            DockEvent::PointerUp => self.drag.take().is_some(),
+            DockEvent::HoveredItemChanged {
+                item_index,
+                anchor_x,
+                anchor_y,
+            } => {
+                if self.drag.as_ref().map(|d| d.is_dragging).unwrap_or(false) {
+                    return false;
+                }
+                let changed = self.hovered_item != item_index;
+                self.hovered_item = item_index;
+                self.hover_preview = item_index.and_then(|idx| {
+                    let item = self.items.get(idx)?;
+                    if item.windows.is_empty() {
+                        None
+                    } else {
+                        Some(HoverPreviewState {
+                            item_index: idx,
+                            anchor_x,
+                            anchor_y,
+                            windows: item.windows.clone(),
+                        })
+                    }
+                });
+                changed
+            }
+            DockEvent::FullscreenChanged(is_fullscreen) => {
+                if self.fullscreen_active != is_fullscreen {
+                    self.fullscreen_active = is_fullscreen;
+                    if is_fullscreen {
+                        self.hover_preview = None;
+                    }
+                    self.recompute_visibility();
+                    true
+                } else {
+                    false
+                }
+            }
+            DockEvent::EdgeRevealTriggered(revealed) => {
+                if self.edge_revealed != revealed {
+                    self.edge_revealed = revealed;
+                    self.recompute_visibility();
+                    true
+                } else {
+                    false
+                }
+            }
+            DockEvent::ToggleManualHide => {
+                self.manually_hidden = !self.manually_hidden;
+                if self.manually_hidden {
+                    self.hover_preview = None;
+                }
+                self.recompute_visibility();
+                true
+            }
+            DockEvent::WindowsSynced(windows) => self.sync_windows(windows),
+            DockEvent::ReorderPinned { from, to } => self.reorder_pinned(from, to),
+            DockEvent::PinDroppedFile { path } => {
+                let stem = file_stem(&path);
+                if stem.is_empty() {
+                    return false;
+                }
+                self.apply(DockEvent::PinApp(PinnedAppConfig {
+                    id: format!("pin:{}", stem.to_ascii_lowercase()),
+                    name: stem,
+                    executable: path,
+                    args: Vec::new(),
+                    custom_icon: None,
+                }))
+            }
+            DockEvent::PinApp(app) => {
+                if self.config.pinned_apps.iter().any(|p| p.id == app.id) {
+                    return false;
+                }
+                if let Some(pos) = self.items.iter().position(|i| {
+                    normalize_exe_name(&i.executable) == normalize_exe_name(&app.executable)
+                }) {
+                    if self.items[pos].pinned {
+                        return false;
+                    }
+                    let mut existing = self.items.remove(pos);
+                    existing.pinned = true;
+                    existing.id = app.id.clone();
+                    let insert_pos = self.pinned_count();
+                    self.items.insert(insert_pos, existing);
+                    self.config.pinned_apps.push(app);
+                    return true;
+                }
+                let insert_pos = self.pinned_count();
+                self.config.pinned_apps.push(app.clone());
+                self.items.insert(
+                    insert_pos,
+                    DockItem {
+                        id: app.id,
+                        name: app.name,
+                        executable: app.executable,
+                        pinned: true,
+                        windows: Vec::new(),
+                        unread_badge: None,
+                    },
+                );
+                true
+            }
+            DockEvent::UnpinApp { id } => {
+                let before_cfg = self.config.pinned_apps.len();
+                self.config.pinned_apps.retain(|a| a.id != id);
+                let mut changed = self.config.pinned_apps.len() != before_cfg;
+                let mut still_running = Vec::new();
+                while let Some(pos) = self.items.iter().position(|i| i.id == id && i.pinned) {
+                    let mut item = self.items.remove(pos);
+                    item.pinned = false;
+                    if item.is_running() {
+                        still_running.push(item);
+                    }
+                    changed = true;
+                }
+                self.items.extend(still_running);
+                changed
+            }
+        }
+    }
+
+    pub fn recompute_visibility(&mut self) {
+        if self.manually_hidden {
+            self.visibility = DockVisibility::ManuallyHidden;
+        } else if self.config.dock.hide_on_fullscreen && self.fullscreen_active {
+            self.visibility = DockVisibility::FullscreenHidden;
+        } else if self.config.dock.auto_hide && !self.edge_revealed && self.pointer_pos.is_none() {
+            self.visibility = DockVisibility::AutoHidden;
+        } else {
+            self.visibility = DockVisibility::Visible;
+        }
+    }
+
+    fn sync_windows(&mut self, windows: Vec<WindowInfo>) -> bool {
+        let previous = self.items.clone();
+
+        for item in &mut self.items {
+            item.windows.clear();
+        }
+        self.items.retain(|item| item.pinned);
+
+        for win in windows {
+            let exe_key = normalize_exe_name(&win.executable_path);
+            if let Some(existing) = self
+                .items
+                .iter_mut()
+                .find(|item| normalize_exe_name(&item.executable) == exe_key)
+            {
+                existing.windows.push(win);
+            } else {
+                let display_name = if win.title.is_empty() {
+                    exe_key.clone()
+                } else {
+                    win.title.clone()
+                };
+                self.items.push(DockItem {
+                    id: format!("dyn:{}", exe_key),
+                    name: display_name,
+                    executable: win.executable_path.clone(),
+                    pinned: false,
+                    windows: vec![win],
+                    unread_badge: None,
+                });
+            }
+        }
+
+        self.items != previous
+    }
+
+    fn reorder_pinned(&mut self, from: usize, to: usize) -> bool {
+        let pinned_count = self.pinned_count();
+        if from >= pinned_count || to >= pinned_count || from == to {
+            return false;
+        }
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        let cfg_item = self.config.pinned_apps.remove(from);
+        self.config.pinned_apps.insert(to, cfg_item);
+        if let Some(drag) = &mut self.drag {
+            if drag.item_index == from {
+                drag.item_index = to;
+            }
+        }
+        true
+    }
+}
+
+fn normalize_exe_name(path: &str) -> String {
+    path.rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
+fn file_stem(path: &str) -> String {
+    let base = path.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(path);
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => base[..idx].to_string(),
+        _ => base.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_running_windows_into_pinned_and_appends_unpinned() {
+        let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::WindowsSynced(vec![
+            WindowInfo {
+                hwnd: 101,
+                process_id: 1000,
+                title: "Documents".into(),
+                executable_path: r"C:\Windows\explorer.exe".into(),
+                is_foreground: true,
+                is_minimized: false,
+            },
+            WindowInfo {
+                hwnd: 202,
+                process_id: 2000,
+                title: "Visual Studio Code".into(),
+                executable_path:
+                    r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe".into(),
+                is_foreground: false,
+                is_minimized: false,
+            },
+        ]));
+
+        assert_eq!(state.items.len(), 4);
+        assert!(state.items[0].is_running());
+        assert!(state.items[0].is_active());
+        assert_eq!(state.items[3].id, "dyn:code.exe");
+        assert!(!state.items[3].pinned);
+    }
+
+    #[test]
+    fn fullscreen_and_manual_hide_override_visibility() {
+        let mut state = DockState::new(DockConfig::default());
+        assert_eq!(state.visibility, DockVisibility::Visible);
+        state.apply(DockEvent::FullscreenChanged(true));
+        assert_eq!(state.visibility, DockVisibility::FullscreenHidden);
+        state.apply(DockEvent::FullscreenChanged(false));
+        assert_eq!(state.visibility, DockVisibility::Visible);
+        state.apply(DockEvent::ToggleManualHide);
+        assert_eq!(state.visibility, DockVisibility::ManuallyHidden);
+        state.apply(DockEvent::ToggleManualHide);
+        assert_eq!(state.visibility, DockVisibility::Visible);
+    }
+
+    #[test]
+    fn reorder_pinned_updates_items_and_config() {
+        let mut state = DockState::new(DockConfig::default());
+        assert!(state.apply(DockEvent::ReorderPinned { from: 0, to: 2 }));
+        assert_eq!(state.items[2].id, "explorer");
+        assert_eq!(state.config.pinned_apps[2].id, "explorer");
+    }
+
+    #[test]
+    fn pin_dropped_shortcut_adds_pinned_item() {
+        let mut state = DockState::new(DockConfig::default());
+        let changed = state.apply(DockEvent::PinDroppedFile {
+            path: r"C:\Users\Public\Desktop\Spotify.lnk".into(),
+        });
+        assert!(changed);
+        assert_eq!(state.pinned_count(), 4);
+        assert_eq!(state.items[3].name, "Spotify");
+    }
+
+    #[test]
+    fn drag_activates_after_threshold_and_clears_preview() {
+        let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::PointerDown {
+            item_index: 0,
+            x: 100.0,
+        });
+        state.apply(DockEvent::PointerMoved { x: 104.0, y: 80.0 });
+        assert!(!state.drag.unwrap().is_dragging);
+
+        state.apply(DockEvent::PointerMoved { x: 112.0, y: 80.0 });
+        assert!(state.drag.unwrap().is_dragging);
+        assert!(state.hover_preview.is_none());
+    }
+
+    #[test]
+    fn hover_over_running_item_populates_dwm_preview_state() {
+        let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::WindowsSynced(vec![WindowInfo {
+            hwnd: 777,
+            process_id: 42,
+            title: "PowerShell".into(),
+            executable_path: "wt.exe".into(),
+            is_foreground: true,
+            is_minimized: false,
+        }]));
+        state.apply(DockEvent::HoveredItemChanged {
+            item_index: Some(1),
+            anchor_x: 500.0,
+            anchor_y: 980.0,
+        });
+        let preview = state.hover_preview.expect("preview should populate");
+        assert_eq!(preview.item_index, 1);
+        assert_eq!(preview.windows[0].hwnd, 777);
+    }
+
+    #[test]
+    fn pointer_left_clears_all_hover_preview_and_drag_state() {
+        let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::WindowsSynced(vec![WindowInfo {
+            hwnd: 777,
+            process_id: 42,
+            title: "PowerShell".into(),
+            executable_path: "wt.exe".into(),
+            is_foreground: true,
+            is_minimized: false,
+        }]));
+        state.apply(DockEvent::PointerMoved { x: 500.0, y: 100.0 });
+        state.apply(DockEvent::HoveredItemChanged {
+            item_index: Some(1),
+            anchor_x: 500.0,
+            anchor_y: 80.0,
+        });
+        state.apply(DockEvent::PointerDown {
+            item_index: 1,
+            x: 500.0,
+        });
+
+        assert!(state.apply(DockEvent::PointerLeft));
+        assert!(state.pointer_pos.is_none());
+        assert!(state.hovered_item.is_none());
+        assert!(state.hover_preview.is_none());
+        assert!(state.drag.is_none());
+    }
+
+    #[test]
+    fn pin_and_unpin_running_apps_keep_pinned_prefix_aligned_with_config() {
+        let mut state = DockState::new(DockConfig::default());
+        state.apply(DockEvent::WindowsSynced(vec![
+            WindowInfo {
+                hwnd: 1,
+                process_id: 10,
+                title: "Explorer".into(),
+                executable_path: r"C:\Windows\explorer.exe".into(),
+                is_foreground: false,
+                is_minimized: false,
+            },
+            WindowInfo {
+                hwnd: 2,
+                process_id: 20,
+                title: "Code".into(),
+                executable_path: r"C:\Tools\Code.exe".into(),
+                is_foreground: true,
+                is_minimized: false,
+            },
+            WindowInfo {
+                hwnd: 3,
+                process_id: 30,
+                title: "Spotify".into(),
+                executable_path: r"C:\Tools\Spotify.exe".into(),
+                is_foreground: false,
+                is_minimized: false,
+            },
+        ]));
+
+        // Unpin running Explorer (index 0): it must move past the pinned prefix.
+        assert!(state.apply(DockEvent::UnpinApp {
+            id: "explorer".into()
+        }));
+        // Pin running Spotify (was after Code): it must move into the pinned prefix.
+        assert!(state.apply(DockEvent::PinApp(PinnedAppConfig {
+            id: "spotify".into(),
+            name: "Spotify".into(),
+            executable: r"C:\Tools\Spotify.exe".into(),
+            args: Vec::new(),
+            custom_icon: None,
+        })));
+
+        let pinned_count = state.pinned_count();
+        assert_eq!(pinned_count, state.config.pinned_apps.len());
+        for i in 0..pinned_count {
+            assert!(state.items[i].pinned);
+            assert_eq!(state.items[i].id, state.config.pinned_apps[i].id);
+        }
+        for i in pinned_count..state.items.len() {
+            assert!(!state.items[i].pinned);
+        }
+    }
+}
+

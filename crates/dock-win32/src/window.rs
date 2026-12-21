@@ -1,0 +1,483 @@
+//! Borderless, topmost, non-activating, DirectComposition-ready dock host window
+//! with interactive mouse hover tracking, left/right-click dispatch, mouse wheel,
+//! drag-and-drop pinning (`WM_DROPFILES`), global toggle hotkey (`Ctrl+Alt+B`),
+//! and `WM_NCHITTEST` click-through outside the floating dock capsule.
+
+use crate::{MonitorRect, Win32Error};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+/// High-level UI events emitted by the native Win32 window procedure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowUiEvent {
+    PointerMoved { x: f32, y: f32 },
+    PointerLeft,
+    LeftDown { x: f32, y: f32 },
+    LeftUp { x: f32, y: f32 },
+    MouseWheel { x: f32, y: f32, delta: i32 },
+    RightClick {
+        x: f32,
+        y: f32,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    FilesDropped(Vec<String>),
+    ToggleDockHotkey,
+    QuickSearchHotkey,
+    Closed,
+}
+
+/// Client-space rectangle that captures pointer events; clicks outside pass through
+/// to underlying Windows desktop/application windows (`HTTRANSPARENT`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HitBounds {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl HitBounds {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// Handle to the native dock host window and its safe event stream.
+pub struct DockWindowHandle {
+    pub raw_hwnd: usize,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+    monitor: MonitorRect,
+    hit_bounds: Arc<Mutex<HitBounds>>,
+    events: Receiver<WindowUiEvent>,
+}
+
+impl DockWindowHandle {
+    pub fn set_hit_bounds(&self, bounds: HitBounds) {
+        if let Ok(mut guard) = self.hit_bounds.lock() {
+            *guard = bounds;
+        }
+    }
+
+    pub fn client_to_screen(&self, x: f32, y: f32) -> (i32, i32) {
+        (
+            self.origin_x.saturating_add(x.round() as i32),
+            self.origin_y.saturating_add(y.round() as i32),
+        )
+    }
+
+    pub fn monitor_bottom_y(&self) -> i32 {
+        self.origin_y + self.height
+    }
+
+    pub fn current_monitor_rect(&self) -> MonitorRect {
+        self.monitor
+    }
+
+    /// Repositions and resizes the dock host window onto another monitor (`FollowCursor` mode).
+    pub fn move_to_monitor(&mut self, monitor: MonitorRect) -> bool {
+        let new_x = monitor.left;
+        if monitor.width <= 0 || monitor.height <= 0 {
+            return false;
+        }
+        let Some(new_y) = monitor.top.checked_add(monitor.height)
+            .and_then(|bottom| bottom.checked_sub(self.height)) else {
+            return false;
+        };
+        let new_w = monitor.width;
+        if monitor == self.monitor {
+            return false;
+        }
+
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+            };
+            let hwnd = HWND(self.raw_hwnd as *mut c_void);
+            if SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                new_x,
+                new_y,
+                new_w,
+                self.height,
+                SWP_NOACTIVATE,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+
+        self.origin_x = new_x;
+        self.origin_y = new_y;
+        self.width = new_w;
+        self.monitor = monitor;
+        true
+    }
+
+    pub fn poll_events(&self) -> Vec<WindowUiEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+impl Drop for DockWindowHandle {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+            if self.raw_hwnd != 0 {
+                let hwnd = HWND(self.raw_hwnd as *mut c_void);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+/// Returns the primary monitor bounds in physical pixels.
+pub fn primary_monitor_rect() -> MonitorRect {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        };
+
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let rc = info.rcMonitor;
+            return MonitorRect {
+                left: rc.left,
+                top: rc.top,
+                width: rc.right - rc.left,
+                height: rc.bottom - rc.top,
+            };
+        }
+        MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+/// Creates a transparent, topmost, non-activating Win32 window sized along the bottom edge
+/// with headroom for macOS-style icon magnification.
+pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32Error> {
+    let (tx, rx) = mpsc::channel();
+    let hit_bounds = Arc::new(Mutex::new(HitBounds::default()));
+    let monitor = primary_monitor_rect();
+    let origin_x = monitor.left;
+    let origin_y = monitor.top + monitor.height - surface_height;
+    let width = monitor.width;
+
+    #[cfg(windows)]
+    unsafe {
+        use std::ffi::c_void;
+        use std::sync::mpsc::Sender;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
+            TRACKMOUSEEVENT, VK_SPACE,
+        };
+        use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostQuitMessage, RegisterClassW,
+            SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
+            HTTRANSPARENT, SW_SHOWNOACTIVATE, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+
+        const HOTKEY_TOGGLE_DOCK: i32 = 1;
+        const HOTKEY_QUICK_SEARCH: i32 = 2;
+
+        struct WindowUserState {
+            tx: Sender<WindowUiEvent>,
+            hit_bounds: Arc<Mutex<HitBounds>>,
+            tracking_leave: bool,
+        }
+
+        fn unpack_xy(lparam: LPARAM) -> (f32, f32) {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            (x, y)
+        }
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowUserState;
+            if !ptr.is_null() {
+                let state = &mut *ptr;
+                match msg {
+                    WM_NCHITTEST => {
+                        let (sx, sy) = unpack_xy(lparam);
+                        let mut pt = POINT {
+                            x: sx as i32,
+                            y: sy as i32,
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let inside = state
+                            .hit_bounds
+                            .lock()
+                            .map(|b| b.contains(pt.x as f32, pt.y as f32))
+                            .unwrap_or(false);
+                        return if inside {
+                            LRESULT(HTCLIENT as isize)
+                        } else {
+                            LRESULT(HTTRANSPARENT as isize)
+                        };
+                    }
+                    WM_MOUSEMOVE => {
+                        if !state.tracking_leave {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&mut tme).is_ok() {
+                                state.tracking_leave = true;
+                            }
+                        }
+                        let (x, y) = unpack_xy(lparam);
+                        let _ = state.tx.send(WindowUiEvent::PointerMoved { x, y });
+                        return LRESULT(0);
+                    }
+                    WM_MOUSELEAVE => {
+                        state.tracking_leave = false;
+                        let _ = state.tx.send(WindowUiEvent::PointerLeft);
+                        return LRESULT(0);
+                    }
+                    WM_LBUTTONDOWN => {
+                        let (x, y) = unpack_xy(lparam);
+                        let _ = state.tx.send(WindowUiEvent::LeftDown { x, y });
+                        return LRESULT(0);
+                    }
+                    WM_LBUTTONUP => {
+                        let (x, y) = unpack_xy(lparam);
+                        let _ = state.tx.send(WindowUiEvent::LeftUp { x, y });
+                        return LRESULT(0);
+                    }
+                    WM_MOUSEWHEEL => {
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let (sx, sy) = unpack_xy(lparam);
+                        let mut pt = POINT {
+                            x: sx as i32,
+                            y: sy as i32,
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let _ = state.tx.send(WindowUiEvent::MouseWheel {
+                            x: pt.x as f32,
+                            y: pt.y as f32,
+                            delta,
+                        });
+                        return LRESULT(0);
+                    }
+                    WM_RBUTTONUP => {
+                        let (x, y) = unpack_xy(lparam);
+                        let mut pt = POINT {
+                            x: x as i32,
+                            y: y as i32,
+                        };
+                        let _ = ClientToScreen(hwnd, &mut pt);
+                        let _ = state.tx.send(WindowUiEvent::RightClick {
+                            x,
+                            y,
+                            screen_x: pt.x,
+                            screen_y: pt.y,
+                        });
+                        return LRESULT(0);
+                    }
+                    WM_DROPFILES => {
+                        let hdrop = HDROP(wparam.0 as *mut c_void);
+                        let count = DragQueryFileW(hdrop, u32::MAX, None);
+                        let mut files = Vec::new();
+                        for idx in 0..count {
+                            let len = DragQueryFileW(hdrop, idx, None);
+                            if (1..=32_767).contains(&len) {
+                                let mut buf = vec![0u16; (len + 1) as usize];
+                                let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                                if copied == len {
+                                    if let Ok(path) = String::from_utf16(&buf[..copied as usize]) {
+                                        files.push(path);
+                                    }
+                                }
+                            }
+                        }
+                        DragFinish(hdrop);
+                        if !files.is_empty() {
+                            let _ = state.tx.send(WindowUiEvent::FilesDropped(files));
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_HOTKEY => {
+                        match wparam.0 as i32 {
+                            HOTKEY_TOGGLE_DOCK => {
+                                let _ = state.tx.send(WindowUiEvent::ToggleDockHotkey);
+                            }
+                            HOTKEY_QUICK_SEARCH => {
+                                let _ = state.tx.send(WindowUiEvent::QuickSearchHotkey);
+                            }
+                            _ => {}
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_DESTROY => {
+                        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_DOCK);
+                        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_SEARCH);
+                        let _ = state.tx.send(WindowUiEvent::Closed);
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        drop(Box::from_raw(ptr));
+                        PostQuitMessage(0);
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let module = GetModuleHandleW(PCWSTR::null())
+            .map_err(|e| Win32Error::Api(format!("GetModuleHandleW: {e}")))?;
+        let class_name = w!("Windows11DockHostWindow");
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: HINSTANCE(module.0),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let ex_style =
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name,
+            w!("Windows11 Dock"),
+            WS_POPUP,
+            origin_x,
+            origin_y,
+            width,
+            surface_height,
+            None,
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        )
+        .map_err(|e| Win32Error::Api(format!("CreateWindowExW: {e}")))?;
+
+        let user_state = Box::new(WindowUserState {
+            tx,
+            hit_bounds: Arc::clone(&hit_bounds),
+            tracking_leave: false,
+        });
+        let ptr = Box::into_raw(user_state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            drop(Box::from_raw(ptr));
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            return Err(Win32Error::Api("failed to attach dock window state".into()));
+        }
+
+        // Accept dragging `.exe`/`.lnk` shortcuts onto the dock to pin them.
+        DragAcceptFiles(hwnd, true);
+        // Global Ctrl+Alt+B shortcut to show/hide the dock and Alt+Space for Quick Search.
+        if let Err(err) = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_TOGGLE_DOCK,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            b'B' as u32,
+        ) {
+            tracing::warn!(%err, "global hotkey unavailable");
+        }
+        if let Err(err) = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_QUICK_SEARCH,
+            MOD_ALT | MOD_NOREPEAT,
+            VK_SPACE.0 as u32,
+        ) {
+            tracing::warn!(%err, "global hotkey unavailable");
+        }
+
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const c_void,
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        Ok(DockWindowHandle {
+            raw_hwnd: hwnd.0 as usize,
+            origin_x,
+            origin_y,
+            width,
+            height: surface_height,
+            monitor,
+            hit_bounds,
+            events: rx,
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = tx;
+        Ok(DockWindowHandle {
+            raw_hwnd: 0,
+            origin_x,
+            origin_y,
+            width,
+            height: surface_height,
+            monitor,
+            hit_bounds,
+            events: rx,
+        })
+    }
+}
+

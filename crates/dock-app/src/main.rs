@@ -1,0 +1,937 @@
+//! `dock-app` — Windows 11 native macOS-style Dock v1.0 entry point.
+//!
+//! Integrates:
+//! - DirectComposition + Direct2D + DirectWrite 3-zone rendering & Separate Blocks mode
+//! - WinRT SMTC live Now Playing metadata + CPU/RAM + Volume + Local Clock widgets
+//! - High-DPI 256x256 Shell icons + GPU bitmap cache
+//! - Event-driven `SetWinEventHook` window tracking + zero-copy DWM live thumbnails
+//! - Native `Alt+Space` Quick Search launcher + `Ctrl+Alt+B` global toggle hotkey
+//! - Multi-monitor cursor following with dynamic DXGI swapchain resize
+//! - Crash-safe native taskbar hiding backed by standalone `dock-watchdog`
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use dock_core::{
+    DockConfig, DockEvent, DockLayoutFrame, DockState, IconCache, MagnificationEngine, Widget,
+    WidgetContext, WidgetRenderModel,
+};
+use dock_render::{create_renderer, FrameExtras};
+use dock_widgets::create_widget;
+use dock_win32::appbar::AppBarReservation;
+use dock_win32::backdrop::DockBackdropWindow;
+use dock_win32::events::WinEventWatcher;
+use dock_win32::icons::extract_app_icon;
+use dock_win32::launcher::QuickSearchPopup;
+use dock_win32::media::MediaSessionMonitor;
+use dock_win32::sysinfo::{local_clock_now, SystemSampler};
+use dock_win32::taskbar::TaskbarGuard;
+use dock_win32::thumbnail::DwmThumbnailPreview;
+use dock_win32::tracker::enumerate_user_windows;
+use dock_win32::window::{create_dock_window, DockWindowHandle, HitBounds};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use tracing::{info, warn};
+
+const DOCK_SURFACE_HEIGHT: i32 = 164;
+const ICON_EXTRACT_SIZE: i32 = 256;
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    dock_win32::init_platform();
+
+    let config_path = resolve_config_path();
+    let config = DockConfig::load_or_default(&config_path);
+    info!(
+        path = %config_path.display(),
+        pinned = config.pinned_apps.len(),
+        "loaded dock config"
+    );
+
+    // 1. Spawn watchdog BEFORE hiding the native taskbar; refuse to hide if watchdog failed.
+    let mut watchdog = if config.dock.hide_native_taskbar {
+        spawn_watchdog()
+    } else {
+        None
+    };
+    let mut taskbar_guard = if config.dock.hide_native_taskbar {
+        if watchdog.is_some() {
+            Some(TaskbarGuard::hide())
+        } else {
+            warn!("dock-watchdog unavailable; keeping native Windows taskbar visible for safety");
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Initialize Safe Rust state machine, icon cache, physics engine, and 3-zone widgets.
+    let mut state = DockState::new(config);
+    let mut icons = IconCache::new();
+    let mut physics = MagnificationEngine::new(state.items.len());
+    physics.set_hidden_progress(state.is_hidden());
+    let mut left_widgets: Vec<Box<dyn Widget>> = state
+        .config
+        .widgets
+        .left
+        .iter()
+        .filter_map(|id| create_widget(id))
+        .collect();
+    let mut right_widgets: Vec<Box<dyn Widget>> = state
+        .config
+        .widgets
+        .right
+        .iter()
+        .filter_map(|id| create_widget(id))
+        .collect();
+    let mut sys_sampler = SystemSampler::new();
+    let media_monitor = MediaSessionMonitor::start();
+
+    // 3. Install real-time SetWinEventHook watcher and pre-create native popups for 0ms open.
+    let watcher = WinEventWatcher::install();
+    let mut preview = match DwmThumbnailPreview::new() {
+        Ok(p) => Some(p),
+        Err(err) => {
+            warn!(%err, "failed to create DWM thumbnail preview popup");
+            None
+        }
+    };
+    let mut launcher = match QuickSearchPopup::new() {
+        Ok(l) => Some(l),
+        Err(err) => {
+            warn!(%err, "failed to create Quick Search launcher popup");
+            None
+        }
+    };
+    let mut appbar = match AppBarReservation::new() {
+        Ok(a) => Some(a),
+        Err(err) => {
+            warn!(%err, "failed to create AppBar work-area reservation");
+            None
+        }
+    };
+    let mut backdrop = match DockBackdropWindow::new() {
+        Ok(b) => Some(b),
+        Err(err) => {
+            warn!(%err, "failed to create Windows 11 Acrylic backdrop layer");
+            None
+        }
+    };
+
+    let mut window = match create_dock_window(DOCK_SURFACE_HEIGHT) {
+        Ok(w) => w,
+        Err(err) => {
+            warn!(%err, "failed to create native dock window");
+            return;
+        }
+    };
+
+    let mut renderer =
+        match create_renderer(window.raw_hwnd, window.width as u32, window.height as u32) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(%err, "failed to initialize GPU renderer");
+                return;
+            }
+        };
+
+    // Initial sync, telemetry sample, icon warm-up, and first frame.
+    state.apply(DockEvent::WindowsSynced(enumerate_user_windows()));
+    warm_icons(&state, &mut icons);
+    let initial_ctx = WidgetContext {
+        now_unix_secs: unix_now(),
+        utc_offset_secs: 0,
+        local_clock: local_clock_now(),
+        metrics: sys_sampler.sample(),
+        now_playing: media_monitor.snapshot(),
+    };
+    for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
+        let _ = w.update(&initial_ctx);
+    }
+
+    let left_models = collect_widget_models(&left_widgets);
+    let right_models = collect_widget_models(&right_widgets);
+    let initial_frame = physics.step_three_zone(
+        &left_models,
+        state.items.len(),
+        &right_models,
+        None,
+        window.width as f32,
+        window.height as f32,
+        0.016,
+        &state.config.dock,
+        &state.config.magnification,
+    );
+    update_hit_bounds(
+        &window,
+        &initial_frame,
+        state.config.dock.icon_size * state.config.magnification.max_scale,
+    );
+    sync_backdrop(&window, &state, &initial_frame, &mut backdrop);
+    sync_appbar(taskbar_guard.is_some(), &window, &state, &initial_frame, &mut appbar);
+    if let Err(err) = renderer.render_frame(
+        &initial_frame,
+        &state.items,
+        &icons,
+        &effective_appearance(&state.config.appearance, backdrop.is_some()),
+        state.config.dock.corner_radius,
+        FrameExtras::default(),
+    ) {
+        warn!(%err, "initial render failed");
+    }
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        width = window.width,
+        height = window.height,
+        left_widgets = left_widgets.len(),
+        right_widgets = right_widgets.len(),
+        "Windows 11 Dock initialized"
+    );
+
+    run_event_loop(
+        &mut window,
+        &watcher,
+        &mut preview,
+        &mut launcher,
+        &mut appbar,
+        &mut backdrop,
+        &media_monitor,
+        &mut watchdog,
+        &mut taskbar_guard,
+        &mut sys_sampler,
+        &mut state,
+        &mut icons,
+        &mut physics,
+        &mut left_widgets,
+        &mut right_widgets,
+        &mut *renderer,
+        initial_frame,
+        &config_path,
+    );
+}
+
+fn effective_appearance(
+    configured: &dock_core::AppearanceConfig,
+    available: bool,
+) -> dock_core::AppearanceConfig {
+    let mut appearance = configured.clone();
+    appearance.acrylic_backdrop &= available;
+    appearance
+}
+
+fn sync_backdrop(
+    window: &DockWindowHandle,
+    state: &DockState,
+    frame: &DockLayoutFrame,
+    backdrop: &mut Option<DockBackdropWindow>,
+) {
+    let Some(bd) = backdrop.as_mut() else {
+        return;
+    };
+    let should_show = state.config.appearance.acrylic_backdrop
+        && state.config.appearance.theme.is_glass()
+        && !state.config.appearance.separate_blocks
+        && !state.is_hidden();
+
+    if should_show {
+        let (sx, sy) = window.client_to_screen(frame.dock_left, frame.dock_top);
+        bd.sync(
+            window.raw_hwnd,
+            sx,
+            sy,
+            frame.dock_width.round() as i32,
+            frame.dock_height.round() as i32,
+            state.config.appearance.theme.is_dark(),
+        );
+    } else {
+        bd.hide();
+    }
+}
+
+fn sync_appbar(
+    replacing_taskbar: bool,
+    window: &DockWindowHandle,
+    state: &DockState,
+    frame: &DockLayoutFrame,
+    appbar: &mut Option<AppBarReservation>,
+) {
+    let Some(ab) = appbar.as_mut() else {
+        return;
+    };
+    let should_reserve =
+        replacing_taskbar && state.config.dock.reserve_work_area && !state.config.dock.auto_hide && !state.is_hidden();
+    if should_reserve {
+        let reserve_h = (frame.dock_height + state.config.dock.bottom_margin).round() as i32;
+        ab.reserve_bottom(window.current_monitor_rect(), reserve_h);
+    } else {
+        ab.release();
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn warm_icons(state: &DockState, icons: &mut IconCache) {
+    for item in &state.items {
+        let _ = icons.get_or_load(&item.executable, |path| {
+            extract_app_icon(path, ICON_EXTRACT_SIZE)
+        });
+    }
+}
+
+fn collect_widget_models(widgets: &[Box<dyn Widget>]) -> Vec<WidgetRenderModel> {
+    widgets.iter().map(|w| w.render_model()).collect()
+}
+
+fn update_hit_bounds(window: &DockWindowHandle, frame: &DockLayoutFrame, max_icon_height: f32) {
+    let top = (frame.dock_top + frame.dock_height - max_icon_height - 16.0).min(frame.dock_top);
+    window.set_hit_bounds(HitBounds {
+        left: frame.dock_left - 8.0,
+        top: top.max(0.0),
+        right: frame.dock_left + frame.dock_width + 8.0,
+        bottom: frame.dock_top + frame.dock_height + 12.0,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_event_loop(
+    window: &mut DockWindowHandle,
+    watcher: &WinEventWatcher,
+    preview: &mut Option<DwmThumbnailPreview>,
+    launcher: &mut Option<QuickSearchPopup>,
+    appbar: &mut Option<AppBarReservation>,
+    backdrop: &mut Option<DockBackdropWindow>,
+    media_monitor: &MediaSessionMonitor,
+    watchdog: &mut Option<Child>,
+    taskbar_guard: &mut Option<TaskbarGuard>,
+    sys_sampler: &mut SystemSampler,
+    state: &mut DockState,
+    icons: &mut IconCache,
+    physics: &mut MagnificationEngine,
+    left_widgets: &mut [Box<dyn Widget>],
+    right_widgets: &mut [Box<dyn Widget>],
+    renderer: &mut dyn dock_render::DockRenderer,
+    last_frame: DockLayoutFrame,
+    config_path: &PathBuf,
+) {
+    #[cfg(windows)]
+    {
+        use dock_core::{
+            search_dock, ContextMenuAction, MultiMonitorMode, PinnedAppConfig, SearchResult,
+            SearchResultKind,
+        };
+        use dock_win32::fullscreen::is_fullscreen_app_active;
+        use dock_win32::launch_or_activate;
+        use dock_win32::launcher::{LauncherEvent, LauncherKeyOutcome};
+        use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
+        use dock_win32::sysinfo::{
+            is_cursor_at_bottom_edge, lock_workstation, monitor_at_cursor, set_start_with_windows,
+        };
+        use dock_win32::window::WindowUiEvent;
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+        };
+
+        let mut last_frame = last_frame;
+        let mut last_tick = Instant::now();
+        let mut last_slow_poll = Instant::now();
+        let mut last_edge_poll = Instant::now();
+        let mut retry_frame = false;
+        let mut needs_redraw = true;
+        let mut current_search_results: Vec<SearchResult> = Vec::new();
+
+        let mut pending_launcher_events: Vec<LauncherEvent> = Vec::new();
+
+        loop {
+            let mut launcher_input = false;
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    if let Some(l) = launcher.as_mut() {
+                        match l.handle_key_message(msg.hwnd, msg.message, msg.wParam) {
+                            LauncherKeyOutcome::Consumed => continue,
+                            LauncherKeyOutcome::Event(ev) => {
+                                pending_launcher_events.push(ev);
+                                launcher_input = true;
+                                break;
+                            }
+                            LauncherKeyOutcome::PassThrough => {}
+                        }
+                    }
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                    // Apply a query change before interpreting the next selection.
+                    if let Some(l) = launcher.as_ref().filter(|l| l.is_visible()) {
+                        pending_launcher_events.extend(l.poll_events());
+                        if !pending_launcher_events.is_empty() {
+                            launcher_input = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 1. Drain Dock UI events from `wnd_proc`.
+            for ev in window.poll_events() {
+                match ev {
+                    WindowUiEvent::PointerMoved { x, y } => {
+                        if state.apply(DockEvent::PointerMoved { x, y }) {
+                            needs_redraw = true;
+                        }
+
+                        if let Some(drag) = state.drag {
+                            if drag.is_dragging {
+                                if let Some(target_idx) = MagnificationEngine::nearest_slot_index(
+                                    &last_frame,
+                                    x,
+                                    state.pinned_count(),
+                                ) {
+                                    if state.apply(DockEvent::ReorderPinned {
+                                        from: drag.item_index,
+                                        to: target_idx,
+                                    }) {
+                                        needs_redraw = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            let hovered = MagnificationEngine::hit_test(&last_frame, x, y);
+                            let (ax, ay) = hovered
+                                .and_then(|i| last_frame.items.get(i))
+                                .map(|slot| (slot.center_x, slot.bottom_y - slot.size))
+                                .unwrap_or((x, y));
+                            if state.apply(DockEvent::HoveredItemChanged {
+                                item_index: hovered,
+                                anchor_x: ax,
+                                anchor_y: ay,
+                            }) {
+                                sync_dwm_preview(window, state, preview);
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    WindowUiEvent::PointerLeft => {
+                        if state.apply(DockEvent::PointerLeft) {
+                            physics.set_hidden_progress(state.is_hidden());
+                            if let Some(p) = preview.as_mut() {
+                                p.hide();
+                            }
+                            needs_redraw = true;
+                        }
+                    }
+                    WindowUiEvent::LeftDown { x, y } => {
+                        if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
+                            state.apply(DockEvent::PointerDown { item_index: idx, x });
+                        }
+                    }
+                    WindowUiEvent::LeftUp { x, y } => {
+                        let was_dragging = state.drag.map(|d| d.is_dragging).unwrap_or(false);
+                        let _ = state.apply(DockEvent::PointerUp);
+                        if was_dragging {
+                            let _ = state.config.save_to_path(config_path);
+                            needs_redraw = true;
+                        } else if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
+                            if let Some(item) = state.items.get(idx) {
+                                let existing = item.windows.first().map(|w| w.hwnd);
+                                if existing.is_none() {
+                                    physics.trigger_bounce(idx);
+                                    needs_redraw = true;
+                                }
+                                if let Err(err) = launch_or_activate(&item.executable, existing) {
+                                    warn!(app = %item.name, %err, "launch/activate failed");
+                                }
+                            }
+                        } else if let Some(hit_w) =
+                            MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                        {
+                            let wid = hit_w.model.widget_id.clone();
+                            for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
+                                if w.id() == wid {
+                                    execute_widget_action(w.on_click());
+                                    needs_redraw = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    WindowUiEvent::MouseWheel { x, y, delta } => {
+                        if let Some(hit_w) =
+                            MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                        {
+                            let wid = hit_w.model.widget_id.clone();
+                            for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
+                                if w.id() == wid {
+                                    execute_widget_action(w.on_scroll(delta));
+                                    needs_redraw = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    WindowUiEvent::FilesDropped(paths) => {
+                        let mut pinned_any = false;
+                        for path in paths {
+                            if state.apply(DockEvent::PinDroppedFile { path }) {
+                                pinned_any = true;
+                            }
+                        }
+                        if pinned_any {
+                            warm_icons(state, icons);
+                            let _ = state.config.save_to_path(config_path);
+                            needs_redraw = true;
+                        }
+                    }
+                    WindowUiEvent::ToggleDockHotkey => {
+                        if state.apply(DockEvent::ToggleManualHide) {
+                            physics.set_hidden_progress(state.is_hidden());
+                            if state.is_hidden() {
+                                if let Some(p) = preview.as_mut() {
+                                    p.hide();
+                                }
+                            }
+                            needs_redraw = true;
+                        }
+                    }
+                    WindowUiEvent::QuickSearchHotkey => {
+                        if let Some(l) = launcher.as_mut() {
+                            if l.is_visible() {
+                                l.hide();
+                            } else {
+                                if let Some(p) = preview.as_mut() {
+                                    p.hide();
+                                }
+                                current_search_results = search_dock("", state, 8);
+                                l.set_results(&current_search_results);
+                                let mon = monitor_at_cursor()
+                                    .unwrap_or_else(|| window.current_monitor_rect());
+                                l.show(mon);
+                            }
+                        }
+                    }
+                    WindowUiEvent::RightClick {
+                        x,
+                        y,
+                        screen_x,
+                        screen_y,
+                    } => {
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                        let hit_item = MagnificationEngine::hit_test(&last_frame, x, y)
+                            .and_then(|idx| state.items.get(idx).cloned());
+                        let item_ctx = hit_item.as_ref().map(|it| (it.pinned, it.is_running()));
+                        let menu_flags = DockMenuFlags {
+                            separate_blocks: state.config.appearance.separate_blocks,
+                            auto_hide: state.config.dock.auto_hide,
+                            hide_native_taskbar: taskbar_guard.is_some(),
+                            start_with_windows: state.config.dock.start_with_windows,
+                        };
+                        if let Some(action) = show_dock_context_menu(
+                            window.raw_hwnd,
+                            screen_x,
+                            screen_y,
+                            item_ctx,
+                            menu_flags,
+                        ) {
+                            match action {
+                                ContextMenuAction::OpenOrFocus => {
+                                    if let Some(item) = hit_item {
+                                        let existing = item.windows.first().map(|w| w.hwnd);
+                                        let _ = launch_or_activate(&item.executable, existing);
+                                    }
+                                }
+                                ContextMenuAction::TogglePin => {
+                                    if let Some(item) = hit_item {
+                                        if item.pinned {
+                                            state.apply(DockEvent::UnpinApp { id: item.id });
+                                        } else {
+                                            state.apply(DockEvent::PinApp(PinnedAppConfig {
+                                                id: item.id,
+                                                name: item.name,
+                                                executable: item.executable,
+                                                args: Vec::new(),
+                                                custom_icon: None,
+                                            }));
+                                        }
+                                        let _ = state.config.save_to_path(config_path);
+                                        needs_redraw = true;
+                                    }
+                                }
+                                ContextMenuAction::CloseAllWindows => {
+                                    if let Some(item) = hit_item {
+                                        for w in &item.windows {
+                                            close_window(w.hwnd);
+                                        }
+                                    }
+                                }
+                                ContextMenuAction::CycleTheme => {
+                                    state.config.appearance.theme =
+                                        state.config.appearance.theme.next();
+                                    let _ = state.config.save_to_path(config_path);
+                                    needs_redraw = true;
+                                }
+                                ContextMenuAction::ToggleSeparateBlocks => {
+                                    state.config.appearance.separate_blocks =
+                                        !state.config.appearance.separate_blocks;
+                                    let _ = state.config.save_to_path(config_path);
+                                    needs_redraw = true;
+                                }
+                                ContextMenuAction::ToggleAutoHide => {
+                                    state.config.dock.auto_hide = !state.config.dock.auto_hide;
+                                    state.recompute_visibility();
+                                    physics.set_hidden_progress(state.is_hidden());
+                                    let _ = state.config.save_to_path(config_path);
+                                    needs_redraw = true;
+                                }
+                                ContextMenuAction::ToggleNativeTaskbar => {
+                                    let want_hide = taskbar_guard.is_none();
+                                    if want_hide {
+                                        if watchdog.is_none() {
+                                            *watchdog = spawn_watchdog();
+                                        }
+                                        if watchdog.is_some() {
+                                            state.config.dock.hide_native_taskbar = true;
+                                            *taskbar_guard = Some(TaskbarGuard::hide());
+                                        } else {
+                                            warn!("dock-watchdog unavailable; refusing to hide native taskbar");
+                                        }
+                                    } else {
+                                        state.config.dock.hide_native_taskbar = false;
+                                        *taskbar_guard = None;
+                                    }
+                                    needs_redraw = true;
+                                    let _ = state.config.save_to_path(config_path);
+                                }
+                                ContextMenuAction::ToggleStartWithWindows => {
+                                    state.config.dock.start_with_windows =
+                                        !state.config.dock.start_with_windows;
+                                    set_start_with_windows(state.config.dock.start_with_windows);
+                                    let _ = state.config.save_to_path(config_path);
+                                }
+                                ContextMenuAction::OpenConfigFile => {
+                                    if !config_path.exists() {
+                                        let _ = state.config.save_to_path(config_path);
+                                    }
+                                    let _ = launch_or_activate(
+                                        &config_path.to_string_lossy(),
+                                        None,
+                                    );
+                                }
+                                ContextMenuAction::QuitDock => return,
+                            }
+                        }
+                    }
+                    WindowUiEvent::Closed => return,
+                }
+            }
+
+            // 2. Drain `Alt+Space` Quick Search launcher events.
+            if let Some(l) = launcher.as_mut() {
+                let mut all_events: Vec<LauncherEvent> =
+                    pending_launcher_events.drain(..).collect();
+                all_events.extend(l.poll_events());
+                for lev in all_events {
+                    if !l.is_visible() {
+                        break;
+                    }
+                    match lev {
+                        LauncherEvent::QueryChanged(query) => {
+                            current_search_results = search_dock(&query, state, 8);
+                            l.set_results(&current_search_results);
+                        }
+                        LauncherEvent::ExecuteSelected(idx) => {
+                            if let Some(selected) = current_search_results.get(idx).cloned() {
+                                l.hide();
+                                match selected.kind {
+                                    SearchResultKind::RunningWindow { hwnd } => {
+                                        let _ = launch_or_activate("", Some(hwnd));
+                                    }
+                                    SearchResultKind::PinnedApp { executable } => {
+                                        let _ = launch_or_activate(&executable, None);
+                                    }
+                                    SearchResultKind::SystemCommand { command_id } => {
+                                        match command_id {
+                                            "lock" => lock_workstation(),
+                                            "settings" => {
+                                                let _ = launch_or_activate("ms-settings:", None);
+                                            }
+                                            "taskmgr" => {
+                                                let _ = launch_or_activate("taskmgr.exe", None);
+                                            }
+                                            "toggle_blocks" => {
+                                                state.config.appearance.separate_blocks =
+                                                    !state.config.appearance.separate_blocks;
+                                                let _ = state.config.save_to_path(config_path);
+                                                needs_redraw = true;
+                                            }
+                                            "toggle_autohide" => {
+                                                state.config.dock.auto_hide =
+                                                    !state.config.dock.auto_hide;
+                                                state.recompute_visibility();
+                                                physics.set_hidden_progress(state.is_hidden());
+                                                let _ = state.config.save_to_path(config_path);
+                                                needs_redraw = true;
+                                            }
+                                            "cycle_theme" => {
+                                                state.config.appearance.theme =
+                                                    state.config.appearance.theme.next();
+                                                let _ = state.config.save_to_path(config_path);
+                                                needs_redraw = true;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        LauncherEvent::Dismissed => l.hide(),
+                    }
+                }
+            }
+
+            // 3. React immediately to `SetWinEventHook` desktop window changes.
+            if watcher.take_dirty() {
+                if let Some(guard) = taskbar_guard.as_ref() {
+                    let _ = guard.ensure_hidden();
+                }
+                let open_windows = enumerate_user_windows();
+                if state.apply(DockEvent::WindowsSynced(open_windows)) {
+                    warm_icons(state, icons);
+                    needs_redraw = true;
+                }
+            }
+
+            let now = Instant::now();
+            let dt = (now - last_tick).as_secs_f32();
+            last_tick = now;
+
+            // 4. Auto-hide bottom edge reveal + multi-monitor FollowCursor relocation.
+            if now.duration_since(last_edge_poll) >= Duration::from_millis(120) {
+                last_edge_poll = now;
+                needs_redraw |= retry_frame;
+
+                if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
+                    && state.pointer_pos.is_none()
+                {
+                    if let Some(mon) = monitor_at_cursor() {
+                        if window.move_to_monitor(mon) {
+                            if let Err(err) =
+                                renderer.resize(window.width as u32, window.height as u32)
+                            {
+                                warn!(%err, "failed to resize swapchain after monitor change");
+                            }
+                            needs_redraw = true;
+                        }
+                    }
+                }
+
+                if state.config.dock.auto_hide {
+                    let at_edge = is_cursor_at_bottom_edge(window.current_monitor_rect(), 4);
+                    if state.apply(DockEvent::EdgeRevealTriggered(at_edge)) {
+                        physics.set_hidden_progress(state.is_hidden());
+                        needs_redraw = true;
+                    }
+                }
+            }
+
+            // 5. 1-second tick for taskbar anti-resurrection, fullscreen, CPU/RAM, SMTC, and clock.
+            if now.duration_since(last_slow_poll) >= Duration::from_secs(1) {
+                last_slow_poll = now;
+
+                if watchdog.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
+                    warn!("watchdog unavailable, restoring taskbar");
+                    *watchdog = None;
+                    *taskbar_guard = None;
+                    needs_redraw = true;
+                }
+                sync_appbar(taskbar_guard.is_some(), window, state, &last_frame, appbar);
+
+                if let Some(guard) = taskbar_guard.as_ref() {
+                    let _ = guard.ensure_hidden();
+                }
+
+                let fullscreen = is_fullscreen_app_active();
+                if state.apply(DockEvent::FullscreenChanged(fullscreen)) {
+                    physics.set_hidden_progress(state.is_hidden());
+                    if state.is_hidden() {
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                    }
+                    needs_redraw = true;
+                }
+
+                let ctx = WidgetContext {
+                    now_unix_secs: unix_now(),
+                    utc_offset_secs: 0,
+                    local_clock: local_clock_now(),
+                    metrics: sys_sampler.sample(),
+                    now_playing: media_monitor.snapshot(),
+                };
+                for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
+                    if w.update(&ctx) {
+                        needs_redraw = true;
+                    }
+                }
+            }
+
+            if needs_redraw {
+                let left_models = collect_widget_models(left_widgets);
+                let right_models = collect_widget_models(right_widgets);
+                last_frame = physics.step_three_zone(
+                    &left_models,
+                    state.items.len(),
+                    &right_models,
+                    state.pointer_pos.map(|(x, _)| x),
+                    window.width as f32,
+                    window.height as f32,
+                    dt,
+                    &state.config.dock,
+                    &state.config.magnification,
+                );
+                update_hit_bounds(
+                    window,
+                    &last_frame,
+                    state.config.dock.icon_size * state.config.magnification.max_scale,
+                );
+                sync_backdrop(window, state, &last_frame, backdrop);
+                sync_appbar(taskbar_guard.is_some(), window, state, &last_frame, appbar);
+                let extras = FrameExtras {
+                    hovered_item: state.hovered_item,
+                    dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
+                    show_tooltip: state.hover_preview.is_none(),
+                };
+                retry_frame = false;
+                if let Err(err) = renderer.render_frame(
+                    &last_frame,
+                    &state.items,
+                    icons,
+                    &effective_appearance(&state.config.appearance, backdrop.is_some()),
+                    state.config.dock.corner_radius,
+                    extras,
+                ) {
+                    retry_frame = true;
+                    warn!(%err, "render frame failed");
+                }
+                needs_redraw = last_frame.is_animating && !retry_frame;
+            } else if !launcher_input {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            window,
+            watcher,
+            preview,
+            launcher,
+            appbar,
+            backdrop,
+            media_monitor,
+            watchdog,
+            taskbar_guard,
+            sys_sampler,
+            state,
+            icons,
+            physics,
+            left_widgets,
+            right_widgets,
+            renderer,
+            last_frame,
+            config_path,
+        );
+        info!("non-Windows host detected; run `cargo test --workspace` to test core logic, or build on Windows 11 (`x86_64-pc-windows-msvc`).");
+    }
+}
+
+#[cfg(windows)]
+fn execute_widget_action(action: dock_core::WidgetAction) {
+    use dock_core::WidgetAction;
+    use dock_win32::launch_or_activate;
+    use dock_win32::sysinfo::{send_media_key, MediaKey};
+
+    match action {
+        WidgetAction::MediaPlayPause => send_media_key(MediaKey::PlayPause),
+        WidgetAction::VolumeMuteToggle => send_media_key(MediaKey::VolumeMute),
+        WidgetAction::VolumeStep { delta } => {
+            if delta > 0 {
+                send_media_key(MediaKey::VolumeUp);
+            } else if delta < 0 {
+                send_media_key(MediaKey::VolumeDown);
+            }
+        }
+        WidgetAction::RunCommand { program, .. } => {
+            let _ = launch_or_activate(&program, None);
+        }
+        WidgetAction::None | WidgetAction::TogglePopup { .. } | WidgetAction::RequestRefresh => {}
+    }
+}
+
+#[cfg(windows)]
+fn sync_dwm_preview(
+    window: &DockWindowHandle,
+    state: &DockState,
+    preview: &mut Option<DwmThumbnailPreview>,
+) {
+    let Some(preview) = preview.as_mut() else {
+        return;
+    };
+    if let Some(hp) = &state.hover_preview {
+        if let Some(win) = hp.windows.first() {
+            let (sx, sy) = window.client_to_screen(hp.anchor_x, hp.anchor_y);
+            preview.show(win.hwnd, sx, sy);
+            return;
+        }
+    }
+    preview.hide();
+}
+
+fn resolve_config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config.toml")))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
+fn spawn_watchdog() -> Option<Child> {
+    let exe = std::env::current_exe().ok()?;
+    let watchdog_name = if cfg!(windows) {
+        "dock-watchdog.exe"
+    } else {
+        "dock-watchdog"
+    };
+    let watchdog_path = exe.parent()?.join(watchdog_name);
+    if !watchdog_path.exists() {
+        warn!(path = %watchdog_path.display(), "dock-watchdog binary not found next to dock-app");
+        return None;
+    }
+
+    let pid = std::process::id().to_string();
+    match Command::new(&watchdog_path).args(["--pid", &pid]).spawn() {
+        Ok(child) => {
+            info!(watchdog_pid = child.id(), "spawned dock-watchdog");
+            Some(child)
+        }
+        Err(err) => {
+            warn!(%err, "failed to spawn dock-watchdog");
+            None
+        }
+    }
+}
+

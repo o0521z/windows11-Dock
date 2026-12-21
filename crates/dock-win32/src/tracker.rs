@@ -1,0 +1,120 @@
+//! Top-level application window enumeration with `DWMWA_CLOAKED` filtering.
+
+use dock_core::WindowInfo;
+
+/// Enumerates visible, non-cloaked top-level user windows currently open on the desktop.
+pub fn enumerate_user_windows() -> Vec<WindowInfo> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::core::{BOOL, PWSTR};
+        use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+            WS_EX_TOOLWINDOW,
+        };
+
+        struct Collector {
+            foreground: HWND,
+            windows: Vec<WindowInfo>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let collector = &mut *(lparam.0 as *mut Collector);
+
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+
+            // Skip cloaked UWP background / other-virtual-desktop windows.
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+
+            let title_len = GetWindowTextLengthW(hwnd);
+            if title_len <= 0 {
+                return BOOL(1);
+            }
+
+            let mut title_buf = vec![0u16; (title_len as usize).saturating_add(1)];
+            let copied = (GetWindowTextW(hwnd, &mut title_buf).max(0) as usize).min(title_buf.len());
+            let title = String::from_utf16_lossy(&title_buf[..copied]);
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return BOOL(1);
+            }
+            let executable_path = query_process_path(pid).unwrap_or_default();
+
+            if executable_path.is_empty() {
+                return BOOL(1);
+            }
+
+            collector.windows.push(WindowInfo {
+                hwnd: hwnd.0 as u64,
+                process_id: pid,
+                title,
+                executable_path,
+                is_foreground: hwnd == collector.foreground,
+                is_minimized: IsIconic(hwnd).as_bool(),
+            });
+
+            BOOL(1)
+        }
+
+        unsafe fn query_process_path(pid: u32) -> Option<String> {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let res = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = CloseHandle(handle);
+            res.ok()?;
+            let len = (size as usize).min(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+
+        let mut collector = Collector {
+            foreground: unsafe { GetForegroundWindow() },
+            windows: Vec::new(),
+        };
+
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_proc),
+                LPARAM(&mut collector as *mut Collector as isize),
+            );
+        }
+
+        collector.windows
+    }
+
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
