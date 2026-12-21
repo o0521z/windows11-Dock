@@ -41,9 +41,15 @@
 | `scripts/build-windows.ps1` | 构建脚本 | Windows 11 本地一键测试、编译发布并打包到 `dist/` |
 | `.github/workflows/release.yml` | CI/CD | GitHub Actions 自动编译并打包 `windows11-dock-x86_64-windows.zip` |
 
-## 构建与运行
+## 下载与安装（Windows 11）
 
-### Windows 11 一键构建便携版
+### 方式一：直接下载安装版 `.exe`（推荐）
+前往 [GitHub Releases](https://github.com/QFgood/windows11-Dock/releases) 下载 **`Windows11DockSetup-1.0.0-x64.exe`** 双击安装：
+- 免管理员权限（安装至 `%LOCALAPPDATA%\Programs\Windows11Dock`），支持在 Windows 设置 →「已安装的应用」中一键卸载；
+- 配置文件保存在 `%APPDATA%\Windows11Dock\config.toml`，升级/重装自动保留个人配置；
+- 若首次运行出现 Windows SmartScreen 蓝色提示（独立开源软件未购买代码签名证书），点击 **更多信息 → 仍要运行** 即可。
+
+### 方式二：本地源码一键构建（便携版 + 安装版）
 
 ```powershell
 .\scripts\build-windows.ps1

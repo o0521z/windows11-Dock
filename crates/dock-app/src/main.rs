@@ -903,6 +903,21 @@ fn sync_dwm_preview(
 }
 
 fn resolve_config_path() -> PathBuf {
+    if let Some(portable) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config.toml")))
+    {
+        if portable.exists() {
+            return portable;
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata)
+                .join("Windows11Dock")
+                .join("config.toml");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("config.toml")))

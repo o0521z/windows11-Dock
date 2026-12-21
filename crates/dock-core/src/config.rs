@@ -236,6 +236,11 @@ impl DockConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let content = toml::to_string_pretty(self)?;
         fs::write(path, content)?;
         Ok(())

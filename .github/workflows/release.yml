@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -16,6 +19,23 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
+            $version = $Matches[1]
+          } else {
+            $cargo = Get-Content Cargo.toml -Raw
+            if ($cargo -match 'version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              $version = "1.0.0"
+            }
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Windows 11 Dock version: $version"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -29,15 +49,68 @@ jobs:
       - name: Package Windows 11 Portable Zip
         shell: pwsh
         run: |
+          $ver = "${{ steps.ver.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/dock-app.exe dist/
           Copy-Item target/release/dock-watchdog.exe dist/
           Copy-Item config.example.toml dist/config.toml
           Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath windows11-dock-x86_64-windows.zip -Force
+          Compress-Archive -Path dist/* -DestinationPath "windows11-dock-$ver-x86_64-windows.zip" -Force
 
-      - name: Upload Release Artifact
+      - name: Build Windows 11 Installer (.exe via Inno Setup 6)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            Write-Host "ISCC.exe not found in default path, installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          & $iscc "/DMyAppVersion=$ver" "installer\windows11-dock.iss"
+          Get-ChildItem dist-installer
+
+      - name: Upload Installer & Portable Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows11-dock-x86_64-windows
-          path: windows11-dock-x86_64-windows.zip
+          name: windows11-dock-${{ steps.ver.outputs.version }}-x64
+          path: |
+            dist-installer/Windows11DockSetup-${{ steps.ver.outputs.version }}-x64.exe
+            windows11-dock-${{ steps.ver.outputs.version }}-x86_64-windows.zip
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $installer = "dist-installer/Windows11DockSetup-$ver-x64.exe"
+          $portable = "windows11-dock-$ver-x86_64-windows.zip"
+          $notes = @(
+            "## Windows 11 Dock $tag",
+            "",
+            "纯 Rust + 原生 DirectComposition / Direct2D / DirectWrite / WinRT 打造的 Windows 11 macOS 风格 Dock 栏（零 WebView）。",
+            "",
+            "### 下载文件",
+            "- **安装版（推荐）**：Windows11DockSetup-$ver-x64.exe — 免管理员权限单用户安装，支持 Windows 设置「已安装的应用」一键卸载、开机自启与配置保留。",
+            "- **便携版**：windows11-dock-$ver-x86_64-windows.zip — 解压直接运行 dock-app.exe。",
+            "",
+            "### 常用操作",
+            "- Alt + Space：0ms 快速搜索启动器（窗口 / 应用 / 锁屏 / 切主题）",
+            "- Ctrl + Alt + B：全局显示 / 隐藏 Dock",
+            "- 右键 Dock：切换主题、独立胶囊分块、自动隐藏、开机自启、编辑配置或退出恢复原生任务栏"
+          ) -join "`n"
+          Set-Content -Path release-notes.md -Value $notes -Encoding UTF8
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $installer $portable --clobber
+          } else {
+            gh release create $tag $installer $portable --title "Windows 11 Dock $tag" --notes-file release-notes.md --latest
+          }
