@@ -1,4 +1,5 @@
-//! Fullscreen game / video detection so the dock steps aside automatically.
+//! Fullscreen game / video and maximized application detection so the dock
+//! steps aside automatically or collapses into a bottom-center wake bar.
 
 /// Returns `true` when an exclusive D3D fullscreen game or fullscreen presentation is active.
 pub fn is_fullscreen_app_active() -> bool {
@@ -24,3 +25,79 @@ pub fn is_fullscreen_app_active() -> bool {
     }
 }
 
+/// Returns `true` when the active foreground user window on `dock_monitor` is maximized
+/// (`IsZoomed`) or covers virtually the entire monitor (e.g. borderless fullscreen / browser F11).
+///
+/// Desktop shells, taskbars, hidden-tray flyouts, and our own dock/launcher windows are ignored.
+pub fn is_foreground_maximized(dock_raw_hwnd: usize, dock_monitor: crate::MonitorRect) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible, IsZoomed,
+        };
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg.0 as usize == dock_raw_hwnd || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(fg, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows11DockHost"
+                    | "Windows11DockBackdrop"
+                    | "Windows11DockQuickSearch"
+                    | "Windows11DockThumbnailPreview"
+            ) {
+                return false;
+            }
+        }
+
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return false;
+        }
+        // Only collapse the dock when the maximized window actually occupies the dock's monitor.
+        if info.rcMonitor.left != dock_monitor.left || info.rcMonitor.top != dock_monitor.top {
+            return false;
+        }
+
+        if IsZoomed(fg).as_bool() {
+            return true;
+        }
+
+        // Also detect borderless fullscreen apps (e.g. F11 browser, video players, borderless games)
+        // whose window rect fills >= 98% of their monitor width & height.
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+        let mon_w = (info.rcMonitor.right - info.rcMonitor.left).max(1);
+        let mon_h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
+        let win_w = win_rc.right - win_rc.left;
+        let win_h = win_rc.bottom - win_rc.top;
+        win_w * 100 >= mon_w * 98 && win_h * 100 >= mon_h * 98
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (dock_raw_hwnd, dock_monitor);
+        false
+    }
+}

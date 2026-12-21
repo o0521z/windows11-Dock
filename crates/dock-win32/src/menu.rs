@@ -6,6 +6,7 @@ use dock_core::ContextMenuAction;
 #[derive(Debug, Clone, Copy)]
 pub struct DockMenuFlags {
     pub only_show_minimized: bool,
+    pub hide_on_maximized: bool,
     pub separate_blocks: bool,
     pub auto_hide: bool,
     pub hide_native_taskbar: bool,
@@ -39,6 +40,7 @@ pub fn show_dock_context_menu(
         const CMD_TOGGLE_PIN: usize = 1002;
         const CMD_CLOSE_ALL: usize = 1003;
         const CMD_TOGGLE_MINIMIZED_ONLY: usize = 2000;
+        const CMD_TOGGLE_HIDE_ON_MAXIMIZED: usize = 2007;
         const CMD_CYCLE_THEME: usize = 2001;
         const CMD_TOGGLE_BLOCKS: usize = 2002;
         const CMD_TOGGLE_AUTOHIDE: usize = 2003;
@@ -84,6 +86,12 @@ pub fn show_dock_context_menu(
             CMD_TOGGLE_MINIMIZED_ONLY,
             w!("仅显示最小化应用"),
         );
+        let _ = AppendMenuW(
+            menu,
+            check(flags.hide_on_maximized),
+            CMD_TOGGLE_HIDE_ON_MAXIMIZED,
+            w!("全屏/最大化时折叠为唤醒条"),
+        );
         let _ = AppendMenuW(menu, MF_STRING, CMD_CYCLE_THEME, w!("切换玻璃主题"));
         let _ = AppendMenuW(
             menu,
@@ -125,6 +133,7 @@ pub fn show_dock_context_menu(
             CMD_TOGGLE_PIN => Some(ContextMenuAction::TogglePin),
             CMD_CLOSE_ALL => Some(ContextMenuAction::CloseAllWindows),
             CMD_TOGGLE_MINIMIZED_ONLY => Some(ContextMenuAction::ToggleOnlyMinimized),
+            CMD_TOGGLE_HIDE_ON_MAXIMIZED => Some(ContextMenuAction::ToggleHideOnMaximized),
             CMD_CYCLE_THEME => Some(ContextMenuAction::CycleTheme),
             CMD_TOGGLE_BLOCKS => Some(ContextMenuAction::ToggleSeparateBlocks),
             CMD_TOGGLE_AUTOHIDE => Some(ContextMenuAction::ToggleAutoHide),
@@ -160,4 +169,3 @@ pub fn close_window(raw_hwnd: u64) {
         let _ = raw_hwnd;
     }
 }
-

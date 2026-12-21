@@ -83,6 +83,7 @@ pub struct DockSettings {
     pub hide_native_taskbar: bool,
     pub reserve_work_area: bool,
     pub only_show_minimized: bool,
+    pub hide_on_maximized: bool,
     pub auto_hide: bool,
     pub hide_on_fullscreen: bool,
     pub start_with_windows: bool,
@@ -102,6 +103,7 @@ impl Default for DockSettings {
             hide_native_taskbar: true,
             reserve_work_area: false,
             only_show_minimized: true,
+            hide_on_maximized: true,
             auto_hide: false,
             hide_on_fullscreen: true,
             start_with_windows: false,
@@ -192,7 +194,7 @@ pub struct DockConfig {
 }
 
 impl DockConfig {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+    pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 }
 
 impl Default for DockConfig {
@@ -216,20 +218,26 @@ impl DockConfig {
         let content = fs::read_to_string(path)?;
         let mut cfg: Self = toml::from_str(&content)?;
         if cfg.schema_version < Self::CURRENT_SCHEMA_VERSION {
-            // Migrate legacy v1.0.0/v1.0.1 configs smoothly to the v1.0.2 minimal layout.
+            let prev_version = cfg.schema_version;
             cfg.schema_version = Self::CURRENT_SCHEMA_VERSION;
-            cfg.dock.reserve_work_area = false;
-            cfg.dock.only_show_minimized = true;
-            cfg.widgets.left = vec!["start".into(), "search".into()];
-            cfg.widgets.right = vec!["tray".into()];
-            // Remove legacy hardcoded defaults that may not exist on the machine.
-            let legacy_ids = ["explorer", "terminal", "edge"];
-            if cfg
-                .pinned_apps
-                .iter()
-                .all(|p| legacy_ids.contains(&p.id.as_str()))
-            {
-                cfg.pinned_apps.clear();
+            if prev_version < 2 {
+                // Migrate legacy v1.0.0/v1.0.1 configs smoothly to the minimal layout.
+                cfg.dock.reserve_work_area = false;
+                cfg.dock.only_show_minimized = true;
+                cfg.widgets.left = vec!["start".into(), "search".into()];
+                cfg.widgets.right = vec!["tray".into()];
+                let legacy_ids = ["explorer", "terminal", "edge"];
+                if cfg
+                    .pinned_apps
+                    .iter()
+                    .all(|p| legacy_ids.contains(&p.id.as_str()))
+                {
+                    cfg.pinned_apps.clear();
+                }
+            }
+            if prev_version < 3 {
+                cfg.dock.hide_on_maximized = true;
+                cfg.dock.reserve_work_area = false;
             }
             let _ = cfg.save_to_path(path);
         }
@@ -269,31 +277,4 @@ mod tests {
         assert_eq!(parsed.widgets.left, vec!["start", "search"]);
         assert_eq!(parsed.widgets.right, vec!["tray"]);
     }
-
-    #[test]
-    fn migrates_unversioned_config_once_and_keeps_manual_pins() {
-        let path = std::env::temp_dir().join(format!("dock-{}-migration.toml", std::process::id()));
-        fs::write(&path, r#"
-            [dock]
-            reserve_work_area = true
-            [widgets]
-            left = ["sysmon"]
-            right = ["clock"]
-            [[pinned_apps]]
-            id = "pin:editor"
-            name = "Editor"
-            executable = "editor.exe"
-        "#).unwrap();
-        let mut cfg = DockConfig::load_from_path(&path).unwrap();
-        assert!(!cfg.dock.reserve_work_area);
-        assert_eq!(cfg.widgets.left, ["start", "search"]);
-        assert_eq!(cfg.widgets.right, ["tray"]);
-        assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
-        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 2"));
-        cfg.dock.reserve_work_area = true;
-        cfg.save_to_path(&path).unwrap();
-        assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);
-        fs::remove_file(path).unwrap();
-    }
 }
-

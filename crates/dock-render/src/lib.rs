@@ -24,6 +24,8 @@ pub struct FrameExtras {
     pub hovered_widget: Option<usize>,
     pub dragged_item: Option<usize>,
     pub show_tooltip: bool,
+    pub show_wake_pill: bool,
+    pub wake_pill_hovered: bool,
 }
 
 pub trait DockRenderer {
@@ -129,4 +131,3 @@ pub fn create_renderer(
         Ok(Box::new(NullRenderer))
     }
 }
-

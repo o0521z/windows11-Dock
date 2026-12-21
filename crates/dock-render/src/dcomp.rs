@@ -366,7 +366,6 @@ impl DockRenderer for DCompRenderer {
             let widget_hover_brush = ctx
                 .CreateSolidColorBrush(&rgba(widget_hover_rgba), None)
                 .map_err(|e| RenderError::Present(format!("widget hover brush: {e}")))?;
-
             let search_pill_rgba = if appearance.theme.is_dark() {
                 [1.0, 1.0, 1.0, 0.10]
             } else {
@@ -397,6 +396,93 @@ impl DockRenderer for DCompRenderer {
                 b: 0.0,
                 a: 0.0,
             }));
+
+            // 0. When a maximized/fullscreen app is active, collapse the dock into a sleek
+            //    bottom-center wake indicator bar (clickable to reveal the dock).
+            if extras.show_wake_pill {
+                let wp = layout.wake_pill;
+                let expand_x = if extras.wake_pill_hovered { 10.0 } else { 0.0 };
+                let expand_y = if extras.wake_pill_hovered { 1.0 } else { 0.0 };
+
+                let halo_brush = ctx
+                    .CreateSolidColorBrush(
+                        &rgba([0.05, 0.06, 0.08, if extras.wake_pill_hovered { 0.62 } else { 0.42 }]),
+                        None,
+                    )
+                    .map_err(|e| RenderError::Present(format!("wake halo brush: {e}")))?;
+                let bar_brush = ctx
+                    .CreateSolidColorBrush(
+                        &rgba([0.96, 0.97, 1.0, if extras.wake_pill_hovered { 0.96 } else { 0.78 }]),
+                        None,
+                    )
+                    .map_err(|e| RenderError::Present(format!("wake bar brush: {e}")))?;
+
+                let halo_rect = D2D_RECT_F {
+                    left: wp.left - expand_x - 2.0,
+                    top: wp.top - expand_y - 1.5,
+                    right: wp.left + wp.width + expand_x + 2.0,
+                    bottom: wp.top + wp.height + expand_y + 1.5,
+                };
+                let halo_r = (halo_rect.bottom - halo_rect.top) * 0.5;
+                let halo_pill = D2D1_ROUNDED_RECT {
+                    rect: halo_rect,
+                    radiusX: halo_r,
+                    radiusY: halo_r,
+                };
+                ctx.FillRoundedRectangle(&halo_pill, &halo_brush);
+                ctx.DrawRoundedRectangle(&halo_pill, &border_brush, 0.7, None);
+
+                let bar_rect = D2D_RECT_F {
+                    left: wp.left - expand_x,
+                    top: wp.top - expand_y,
+                    right: wp.left + wp.width + expand_x,
+                    bottom: wp.top + wp.height + expand_y,
+                };
+                let bar_r = (bar_rect.bottom - bar_rect.top) * 0.5;
+                let bar_pill = D2D1_ROUNDED_RECT {
+                    rect: bar_rect,
+                    radiusX: bar_r,
+                    radiusY: bar_r,
+                };
+                ctx.FillRoundedRectangle(&bar_pill, &bar_brush);
+
+                if extras.wake_pill_hovered {
+                    let tip_label = "点击唤出 Dock";
+                    let label_w = 112.0;
+                    let label_h = 24.0;
+                    let anchor_cx = wp.left + wp.width * 0.5;
+                    let tip_rect = D2D_RECT_F {
+                        left: anchor_cx - label_w * 0.5,
+                        top: (bar_rect.top - label_h - 8.0).max(4.0),
+                        right: anchor_cx + label_w * 0.5,
+                        bottom: (bar_rect.top - 8.0).max(4.0 + label_h),
+                    };
+                    let tip_pill = D2D1_ROUNDED_RECT {
+                        rect: tip_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    ctx.FillRoundedRectangle(&tip_pill, &tooltip_bg_brush);
+                    ctx.DrawRoundedRectangle(&tip_pill, &border_brush, 0.8, None);
+                    let utf16: Vec<u16> = tip_label.encode_utf16().collect();
+                    ctx.DrawText(
+                        &utf16,
+                        &self.tooltip_text_format,
+                        &tip_rect,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                ctx.EndDraw(None, None)
+                    .map_err(|e| RenderError::Present(format!("EndDraw wake pill: {e}")))?;
+                self.swap_chain
+                    .Present(1, DXGI_PRESENT(0))
+                    .ok()
+                    .map_err(|e| RenderError::Present(format!("Present wake pill: {e}")))?;
+                return Ok(());
+            }
 
             // 1. Draw glass background: either unified pill OR Astradock-style separate zone capsules.
             if appearance.separate_blocks && !layout.blocks.is_empty() {
@@ -518,7 +604,7 @@ impl DockRenderer for DCompRenderer {
                 }
             }
 
-            // 3. Draw Left & Right zone widgets with hover pill highlight and crisp 1- or 2-line DirectWrite typography.
+            // 3. Draw Left & Right zone widgets (native Windows 11 Start logo, Search pill, Tray chevron, etc.).
             for (w_idx, w) in layout.widgets.iter().enumerate() {
                 let is_hovered = extras.hovered_widget == Some(w_idx);
                 if is_hovered && w.model.widget_id != "search" {
@@ -753,4 +839,3 @@ fn rgba(c: [f32; 4]) -> D2D1_COLOR_F {
         a: c[3],
     }
 }
-

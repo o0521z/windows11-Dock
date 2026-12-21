@@ -87,6 +87,10 @@ pub struct DockLayoutFrame {
     pub items: Vec<ItemLayout>,
     pub widgets: Vec<WidgetLayout>,
     pub blocks: Vec<BlockRect>,
+    /// Visual bounding box of the bottom-center wake indicator bar when collapsed.
+    pub wake_pill: BlockRect,
+    /// Forgiving click hit-test bounding box around `wake_pill`.
+    pub wake_hit: BlockRect,
     pub is_animating: bool,
 }
 
@@ -375,6 +379,22 @@ impl MagnificationEngine {
             });
         }
 
+        let wake_w = 128.0_f32.min((surface_width - 32.0).max(60.0));
+        let wake_h = 5.0_f32;
+        let wake_pill = BlockRect {
+            left: (surface_width - wake_w) * 0.5,
+            top: (surface_height - 10.0).max(0.0),
+            width: wake_w,
+            height: wake_h,
+        };
+        let wake_hit_w = wake_w + 36.0;
+        let wake_hit = BlockRect {
+            left: (surface_width - wake_hit_w) * 0.5,
+            top: (surface_height - 22.0).max(0.0),
+            width: wake_hit_w,
+            height: 22.0,
+        };
+
         DockLayoutFrame {
             dock_left,
             dock_top,
@@ -385,8 +405,16 @@ impl MagnificationEngine {
             items,
             widgets,
             blocks,
+            wake_pill,
+            wake_hit,
             is_animating,
         }
+    }
+
+    /// Returns `true` if `(x, y)` lies within the bottom-center wake indicator click zone.
+    pub fn hit_test_wake_pill(frame: &DockLayoutFrame, x: f32, y: f32) -> bool {
+        let b = frame.wake_hit;
+        x >= b.left && x <= b.left + b.width && y >= b.top && y <= b.top + b.height
     }
 
     pub fn hit_test(frame: &DockLayoutFrame, x: f32, y: f32) -> Option<usize> {
@@ -531,4 +559,3 @@ mod tests {
         assert!((right_pad - dock_cfg.padding_x).abs() < 0.01);
     }
 }
-

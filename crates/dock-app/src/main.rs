@@ -54,8 +54,9 @@ fn main() {
     );
 
     // 1. Spawn watchdog BEFORE hiding the native taskbar; refuse to hide if watchdog failed.
+    let restore_pinned_on_exit = !dock_win32::taskbar::is_native_taskbar_autohide();
     let mut watchdog = if config.dock.hide_native_taskbar {
-        spawn_watchdog()
+        spawn_watchdog(restore_pinned_on_exit)
     } else {
         None
     };
@@ -142,6 +143,10 @@ fn main() {
 
     // Initial sync, telemetry sample, icon warm-up, and first frame.
     state.apply(DockEvent::WindowsSynced(enumerate_user_windows()));
+    let initial_maximized =
+        dock_win32::fullscreen::is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
+    state.apply(DockEvent::MaximizedChanged(initial_maximized));
+    physics.set_hidden_progress(state.is_hidden());
     warm_icons(&state, &mut icons);
     let initial_ctx = WidgetContext {
         now_unix_secs: unix_now(),
@@ -169,6 +174,7 @@ fn main() {
     );
     update_hit_bounds(
         &window,
+        &state,
         &initial_frame,
         state.config.dock.icon_size * state.config.magnification.max_scale,
     );
@@ -180,7 +186,11 @@ fn main() {
         &icons,
         &effective_appearance(&state.config.appearance, backdrop.is_some()),
         state.config.dock.corner_radius,
-        FrameExtras::default(),
+        FrameExtras {
+            show_wake_pill: state.is_wake_pill_mode(),
+            wake_pill_hovered: state.wake_pill_hovered,
+            ..Default::default()
+        },
     ) {
         warn!(%err, "initial render failed");
     }
@@ -306,13 +316,45 @@ fn collect_widget_models(widgets: &[Box<dyn Widget>]) -> Vec<WidgetRenderModel> 
     widgets.iter().map(|w| w.render_model()).collect()
 }
 
-fn update_hit_bounds(window: &DockWindowHandle, frame: &DockLayoutFrame, max_icon_height: f32) {
-    let top = (frame.dock_top + frame.dock_height - max_icon_height - 16.0).min(frame.dock_top);
+fn update_hit_bounds(
+    window: &DockWindowHandle,
+    state: &DockState,
+    frame: &DockLayoutFrame,
+    max_icon_height: f32,
+) {
+    if state.is_wake_pill_mode() {
+        let h = frame.wake_hit;
+        window.set_hit_bounds(HitBounds {
+            left: h.left,
+            top: h.top,
+            right: h.left + h.width,
+            bottom: h.top + h.height,
+        });
+        return;
+    }
+
+    if state.is_hidden() {
+        window.set_hit_bounds(HitBounds {
+            left: 1.0,
+            top: 1.0,
+            right: 0.0,
+            bottom: 0.0,
+        });
+        return;
+    }
+
+    let surface_h = window.height as f32;
+    let resting_top = (surface_h - frame.dock_height - state.config.dock.bottom_margin - 20.0)
+        .max(0.0);
+    let active_top = (frame.dock_top + frame.dock_height - max_icon_height - 16.0)
+        .min(frame.dock_top)
+        .min(resting_top);
     window.set_hit_bounds(HitBounds {
-        left: frame.dock_left - 8.0,
-        top: top.max(0.0),
-        right: frame.dock_left + frame.dock_width + 8.0,
-        bottom: frame.dock_top + frame.dock_height + 12.0,
+        left: (frame.dock_left - 8.0).min(frame.wake_hit.left),
+        top: active_top.max(0.0),
+        right: (frame.dock_left + frame.dock_width + 8.0)
+            .max(frame.wake_hit.left + frame.wake_hit.width),
+        bottom: (frame.dock_top + frame.dock_height + 16.0).max(surface_h),
     });
 }
 
@@ -343,7 +385,7 @@ fn run_event_loop(
             search_dock, ContextMenuAction, MultiMonitorMode, PinnedAppConfig, SearchResult,
             SearchResultKind,
         };
-        use dock_win32::fullscreen::is_fullscreen_app_active;
+        use dock_win32::fullscreen::{is_foreground_maximized, is_fullscreen_app_active};
         use dock_win32::launch_or_activate;
         use dock_win32::launcher::{LauncherEvent, LauncherKeyOutcome};
         use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
@@ -402,6 +444,15 @@ fn run_event_loop(
             for ev in window.poll_events() {
                 match ev {
                     WindowUiEvent::PointerMoved { x, y } => {
+                        if state.is_wake_pill_mode() {
+                            let hit = MagnificationEngine::hit_test_wake_pill(&last_frame, x, y);
+                            if state.wake_pill_hovered != hit {
+                                state.wake_pill_hovered = hit;
+                                needs_redraw = true;
+                            }
+                            continue;
+                        }
+
                         if state.apply(DockEvent::PointerMoved { x, y }) {
                             needs_redraw = true;
                         }
@@ -452,11 +503,23 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::LeftDown { x, y } => {
+                        if state.is_wake_pill_mode() {
+                            continue;
+                        }
                         if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             state.apply(DockEvent::PointerDown { item_index: idx, x });
                         }
                     }
                     WindowUiEvent::LeftUp { x, y } => {
+                        if state.is_wake_pill_mode() {
+                            if MagnificationEngine::hit_test_wake_pill(&last_frame, x, y)
+                                && state.apply(DockEvent::WakeBarClicked)
+                            {
+                                physics.set_hidden_progress(state.is_hidden());
+                                needs_redraw = true;
+                            }
+                            continue;
+                        }
                         let was_dragging = state.drag.map(|d| d.is_dragging).unwrap_or(false);
                         let _ = state.apply(DockEvent::PointerUp);
                         if was_dragging {
@@ -481,7 +544,8 @@ fn run_event_loop(
                                 hit_w.left + hit_w.width * 0.5,
                                 hit_w.top,
                             );
-                            // Clear tooltips and repaint before opening the native popup.
+                            // Dismiss hover tooltip immediately before opening Tray/Start/Search popups
+                            // so the tooltip pill never covers the bottom row of Windows flyouts.
                             let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
                             let _ = renderer.render_frame(
                                 &last_frame,
@@ -494,6 +558,8 @@ fn run_event_loop(
                                     hovered_widget: None,
                                     dragged_item: None,
                                     show_tooltip: false,
+                                    show_wake_pill: state.is_wake_pill_mode(),
+                                    wake_pill_hovered: false,
                                 },
                             );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
@@ -572,7 +638,8 @@ fn run_event_loop(
                         if let Some(p) = preview.as_mut() {
                             p.hide();
                         }
-                        // Clear tooltips and repaint before opening the native popup.
+                        // Clear hover tooltips and repaint once before the blocking Win32 popup menu
+                        // so no black tooltip pill lingers behind the menu.
                         let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
                         let _ = state.apply(DockEvent::HoveredItemChanged {
                             item_index: None,
@@ -590,13 +657,20 @@ fn run_event_loop(
                                 hovered_widget: None,
                                 dragged_item: None,
                                 show_tooltip: false,
+                                show_wake_pill: state.is_wake_pill_mode(),
+                                wake_pill_hovered: false,
                             },
                         );
-                        let hit_item = MagnificationEngine::hit_test(&last_frame, x, y)
-                            .and_then(|idx| state.items.get(idx).cloned());
+                        let hit_item = if state.is_wake_pill_mode() {
+                            None
+                        } else {
+                            MagnificationEngine::hit_test(&last_frame, x, y)
+                                .and_then(|idx| state.items.get(idx).cloned())
+                        };
                         let item_ctx = hit_item.as_ref().map(|it| (it.pinned, it.is_running()));
                         let menu_flags = DockMenuFlags {
                             only_show_minimized: state.config.dock.only_show_minimized,
+                            hide_on_maximized: state.config.dock.hide_on_maximized,
                             separate_blocks: state.config.appearance.separate_blocks,
                             auto_hide: state.config.dock.auto_hide,
                             hide_native_taskbar: taskbar_guard.is_some(),
@@ -649,6 +723,14 @@ fn run_event_loop(
                                     let _ = state.config.save_to_path(config_path);
                                     needs_redraw = true;
                                 }
+                                ContextMenuAction::ToggleHideOnMaximized => {
+                                    state.config.dock.hide_on_maximized =
+                                        !state.config.dock.hide_on_maximized;
+                                    state.recompute_visibility();
+                                    physics.set_hidden_progress(state.is_hidden());
+                                    let _ = state.config.save_to_path(config_path);
+                                    needs_redraw = true;
+                                }
                                 ContextMenuAction::CycleTheme => {
                                     state.config.appearance.theme =
                                         state.config.appearance.theme.next();
@@ -671,8 +753,10 @@ fn run_event_loop(
                                 ContextMenuAction::ToggleNativeTaskbar => {
                                     let want_hide = taskbar_guard.is_none();
                                     if want_hide {
+                                        let restore_pinned =
+                                            !dock_win32::taskbar::is_native_taskbar_autohide();
                                         if watchdog.is_none() {
-                                            *watchdog = spawn_watchdog();
+                                            *watchdog = spawn_watchdog(restore_pinned);
                                         }
                                         if watchdog.is_some() {
                                             state.config.dock.hide_native_taskbar = true;
@@ -784,16 +868,39 @@ fn run_event_loop(
                     warm_icons(state, icons);
                     needs_redraw = true;
                 }
+                let maximized =
+                    is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
+                if state.apply(DockEvent::MaximizedChanged(maximized)) {
+                    physics.set_hidden_progress(state.is_hidden());
+                    if state.is_hidden() {
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                    }
+                    needs_redraw = true;
+                }
             }
 
             let now = Instant::now();
             let dt = (now - last_tick).as_secs_f32();
             last_tick = now;
 
-            // 4. Auto-hide bottom edge reveal + multi-monitor FollowCursor relocation.
+            // 4. Auto-hide bottom edge reveal, maximized-window check, & FollowCursor relocation.
             if now.duration_since(last_edge_poll) >= Duration::from_millis(120) {
                 last_edge_poll = now;
                 needs_redraw |= retry_frame;
+
+                let maximized =
+                    is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
+                if state.apply(DockEvent::MaximizedChanged(maximized)) {
+                    physics.set_hidden_progress(state.is_hidden());
+                    if state.is_hidden() {
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                    }
+                    needs_redraw = true;
+                }
 
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
                     && state.pointer_pos.is_none()
@@ -881,6 +988,7 @@ fn run_event_loop(
                 );
                 update_hit_bounds(
                     window,
+                    state,
                     &last_frame,
                     state.config.dock.icon_size * state.config.magnification.max_scale,
                 );
@@ -897,6 +1005,8 @@ fn run_event_loop(
                     hovered_widget: hovered_widget_idx,
                     dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
                     show_tooltip: state.hover_preview.is_none(),
+                    show_wake_pill: state.is_wake_pill_mode(),
+                    wake_pill_hovered: state.wake_pill_hovered,
                 };
                 retry_frame = false;
                 if let Err(err) = renderer.render_frame(
@@ -1016,7 +1126,7 @@ fn resolve_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
-fn spawn_watchdog() -> Option<Child> {
+fn spawn_watchdog(restore_pinned: bool) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let watchdog_name = if cfg!(windows) {
         "dock-watchdog.exe"
@@ -1030,9 +1140,14 @@ fn spawn_watchdog() -> Option<Child> {
     }
 
     let pid = std::process::id().to_string();
-    match Command::new(&watchdog_path).args(["--pid", &pid]).spawn() {
+    let mut cmd = Command::new(&watchdog_path);
+    cmd.args(["--pid", &pid]);
+    if restore_pinned {
+        cmd.arg("--restore-pinned");
+    }
+    match cmd.spawn() {
         Ok(child) => {
-            info!(watchdog_pid = child.id(), "spawned dock-watchdog");
+            info!(watchdog_pid = child.id(), restore_pinned, "spawned dock-watchdog");
             Some(child)
         }
         Err(err) => {
@@ -1041,4 +1156,3 @@ fn spawn_watchdog() -> Option<Child> {
         }
     }
 }
-

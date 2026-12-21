@@ -36,6 +36,8 @@ impl DockItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockVisibility {
     Visible,
+    /// Collapsed into a sleek centered bottom wake bar while a maximized app is open.
+    WakePill,
     AutoHidden,
     FullscreenHidden,
     ManuallyHidden,
@@ -66,6 +68,7 @@ pub enum ContextMenuAction {
     TogglePin,
     CloseAllWindows,
     ToggleOnlyMinimized,
+    ToggleHideOnMaximized,
     CycleTheme,
     ToggleSeparateBlocks,
     ToggleAutoHide,
@@ -84,6 +87,8 @@ pub enum DockEvent {
     PointerUp,
     WindowsSynced(Vec<WindowInfo>),
     FullscreenChanged(bool),
+    MaximizedChanged(bool),
+    WakeBarClicked,
     EdgeRevealTriggered(bool),
     ToggleManualHide,
     HoveredItemChanged {
@@ -110,6 +115,9 @@ pub struct DockState {
     pub drag: Option<DragState>,
     pub visibility: DockVisibility,
     pub fullscreen_active: bool,
+    pub maximized_active: bool,
+    pub wake_revealed: bool,
+    pub wake_pill_hovered: bool,
     pub edge_revealed: bool,
     pub manually_hidden: bool,
 }
@@ -147,9 +155,16 @@ impl DockState {
             drag: None,
             visibility,
             fullscreen_active: false,
+            maximized_active: false,
+            wake_revealed: false,
+            wake_pill_hovered: false,
             edge_revealed: false,
             manually_hidden: false,
         }
+    }
+
+    pub fn is_wake_pill_mode(&self) -> bool {
+        self.visibility == DockVisibility::WakePill
     }
 
     pub fn pinned_count(&self) -> usize {
@@ -180,7 +195,21 @@ impl DockState {
                 let had_widget = self.hovered_widget.take().is_some();
                 let had_preview = self.hover_preview.take().is_some();
                 let had_drag = self.drag.take().is_some();
-                let changed = had_pointer || had_hover || had_widget || had_preview || had_drag;
+                let had_wake_hover = std::mem::take(&mut self.wake_pill_hovered);
+                // Leaving a wake-revealed dock over a maximized window glides it back into the wake bar.
+                let had_wake_reveal = if self.maximized_active && self.wake_revealed {
+                    self.wake_revealed = false;
+                    true
+                } else {
+                    false
+                };
+                let changed = had_pointer
+                    || had_hover
+                    || had_widget
+                    || had_preview
+                    || had_drag
+                    || had_wake_hover
+                    || had_wake_reveal;
                 self.recompute_visibility();
                 changed
             }
@@ -234,7 +263,34 @@ impl DockState {
                     self.fullscreen_active = is_fullscreen;
                     if is_fullscreen {
                         self.hover_preview = None;
+                        self.wake_revealed = false;
                     }
+                    self.recompute_visibility();
+                    true
+                } else {
+                    false
+                }
+            }
+            DockEvent::MaximizedChanged(is_maximized) => {
+                if self.maximized_active != is_maximized {
+                    self.maximized_active = is_maximized;
+                    if is_maximized {
+                        self.hover_preview = None;
+                        self.wake_revealed = false;
+                    } else {
+                        self.wake_revealed = false;
+                        self.wake_pill_hovered = false;
+                    }
+                    self.recompute_visibility();
+                    true
+                } else {
+                    false
+                }
+            }
+            DockEvent::WakeBarClicked => {
+                if self.visibility == DockVisibility::WakePill {
+                    self.wake_revealed = true;
+                    self.wake_pill_hovered = false;
                     self.recompute_visibility();
                     true
                 } else {
@@ -330,6 +386,9 @@ impl DockState {
             self.visibility = DockVisibility::ManuallyHidden;
         } else if self.config.dock.hide_on_fullscreen && self.fullscreen_active {
             self.visibility = DockVisibility::FullscreenHidden;
+        } else if self.config.dock.hide_on_maximized && self.maximized_active && !self.wake_revealed
+        {
+            self.visibility = DockVisibility::WakePill;
         } else if self.config.dock.auto_hide && !self.edge_revealed && self.pointer_pos.is_none() {
             self.visibility = DockVisibility::AutoHidden;
         } else {
@@ -515,6 +574,27 @@ mod tests {
     }
 
     #[test]
+    fn maximized_app_collapses_dock_to_wake_pill_and_click_wakes_it() {
+        let mut state = DockState::new(DockConfig::default());
+        assert_eq!(state.visibility, DockVisibility::Visible);
+
+        assert!(state.apply(DockEvent::MaximizedChanged(true)));
+        assert_eq!(state.visibility, DockVisibility::WakePill);
+        assert!(state.is_wake_pill_mode());
+        assert!(state.is_hidden());
+
+        assert!(state.apply(DockEvent::WakeBarClicked));
+        assert_eq!(state.visibility, DockVisibility::Visible);
+        assert!(!state.is_hidden());
+
+        assert!(state.apply(DockEvent::PointerLeft));
+        assert_eq!(state.visibility, DockVisibility::WakePill);
+
+        assert!(state.apply(DockEvent::MaximizedChanged(false)));
+        assert_eq!(state.visibility, DockVisibility::Visible);
+    }
+
+    #[test]
     fn reorder_pinned_updates_items_and_config() {
         let mut state = DockState::new(test_config_with_pins(false));
         assert!(state.apply(DockEvent::ReorderPinned { from: 0, to: 2 }));
@@ -652,4 +732,3 @@ mod tests {
         }
     }
 }
-

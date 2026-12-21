@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 license = "MIT"
 authors = ["windows11-dock contributors"]
@@ -35,4 +35,3 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
-
