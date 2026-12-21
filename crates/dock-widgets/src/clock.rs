@@ -27,11 +27,11 @@ impl Widget for ClockWidget {
         let (year, month, day, hour, minute) = if let Some(lc) = ctx.local_clock {
             (lc.year, lc.month, lc.day, lc.hour, lc.minute)
         } else {
-            let local_secs = ctx.now_unix_secs as i64 + ctx.utc_offset_secs as i64;
+            let local_secs = (ctx.now_unix_secs.min(i64::MAX as u64) as i64).saturating_add(ctx.utc_offset_secs as i64);
             let secs_in_day = local_secs.rem_euclid(86_400);
             let h = (secs_in_day / 3_600) as u8;
             let m = ((secs_in_day % 3_600) / 60) as u8;
-            (2026, 1, 1, h, m)
+            (0, 0, 0, h, m)
         };
 
         let key = (year, month, day, hour, minute);
@@ -40,7 +40,9 @@ impl Widget for ClockWidget {
         }
         self.last_key = Some(key);
         self.formatted_time = format!("{:02}:{:02}", hour, minute);
-        self.formatted_date = format!("{}/{:02}/{:02}", year, month, day);
+        self.formatted_date = if year == 0 { String::new() } else {
+            format!("{year:04}/{month:02}/{day:02}")
+        };
         true
     }
 

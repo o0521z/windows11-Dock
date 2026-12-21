@@ -452,7 +452,7 @@ impl MagnificationEngine {
         end_index_exclusive: usize,
     ) -> Option<usize> {
         let end = end_index_exclusive.min(frame.items.len());
-        if start_index >= end {
+        if !x.is_finite() || start_index >= end {
             return None;
         }
         let mut best_idx = start_index;
@@ -578,4 +578,15 @@ mod tests {
         assert!((left_pad - dock_cfg.padding_x).abs() < 0.01);
         assert!((right_pad - dock_cfg.padding_x).abs() < 0.01);
     }
+}
+
+#[test]
+fn drag_slots_are_bounded_even_with_an_old_frame() {
+    let frame = MagnificationEngine::new(4).step(4, None, 800.0, 164.0, 0.01,
+        &DockSettings::default(), &MagnificationConfig::default());
+    let nearest = |x, a, b| MagnificationEngine::nearest_slot_in_range(&frame, x, a, b);
+    assert_eq!(nearest(-100.0, 2, 8), Some(2));
+    assert_eq!(nearest(900.0, 0, 2), Some(1));
+    assert_eq!(nearest(1.0, 4, 8), None);
+    assert_eq!(nearest(f32::NAN, 0, 1), None);
 }

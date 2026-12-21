@@ -22,11 +22,9 @@ impl Widget for ImeWidget {
     }
 
     fn update(&mut self, ctx: &WidgetContext) -> bool {
-        let next = ctx
-            .ime_label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("中");
+        let Some(next) = ctx.ime_label.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
         if self.label == next {
             return false;
         }
@@ -39,7 +37,7 @@ impl Widget for ImeWidget {
         WidgetRenderModel {
             widget_id: self.id().to_string(),
             primary_text: if self.label.is_empty() {
-                "中".to_string()
+                "—".to_string()
             } else {
                 self.label.clone()
             },

@@ -127,3 +127,14 @@ mod tests {
         assert_eq!(search.on_click(), WidgetAction::OpenWindowsSearch);
     }
 }
+
+#[test]
+fn transient_focus_loss_keeps_last_input_mode() {
+    let mut ime = ImeWidget::default();
+    let mut ctx = dock_core::WidgetContext::default();
+    ctx.ime_label = Some("日".into());
+    assert!(ime.update(&ctx));
+    ctx.ime_label = None;
+    assert!(!ime.update(&ctx));
+    assert_eq!(ime.render_model().primary_text, "日");
+}

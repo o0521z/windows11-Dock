@@ -323,4 +323,21 @@ mod tests {
         assert!(DockConfig::load_from_path(&path).unwrap().dock.only_show_minimized);
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn schema_four_expands_only_the_default_right_side_once() {
+        let path = std::env::temp_dir().join(format!("dock-{}-v4.toml", std::process::id()));
+        for right in [vec!["tray"], vec!["clock", "volume"], vec![]] {
+            fs::write(&path, format!("schema_version = 4\n[widgets]\nleft = ['media']\nright = {right:?}")).unwrap();
+            let mut cfg = DockConfig::load_from_path(&path).unwrap();
+            assert_eq!(cfg.widgets.left, ["media"]);
+            assert_eq!(cfg.widgets.right, if right == ["tray"] {
+                vec!["tray", "pixpin", "ime", "clock"]
+            } else { right });
+            cfg.widgets.right = vec!["tray".into()];
+            cfg.save_to_path(&path).unwrap();
+            assert_eq!(DockConfig::load_from_path(&path).unwrap().widgets.right, ["tray"]);
+        }
+        fs::remove_file(path).unwrap();
+    }
 }

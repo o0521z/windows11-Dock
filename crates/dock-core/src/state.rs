@@ -184,6 +184,7 @@ impl DockState {
                     drag.current_x = x;
                     if !drag.is_dragging && (x - drag.start_x).abs() >= Self::DRAG_THRESHOLD_PX {
                         drag.is_dragging = true;
+                        self.hovered_item = None;
                         self.hover_preview = None;
                     }
                 }
@@ -330,6 +331,9 @@ impl DockState {
                 }))
             }
             DockEvent::PinApp(app) => {
+                if app.executable.is_empty() || app.executable.starts_with("pid:") {
+                    return false;
+                }
                 if self.config.pinned_apps.iter().any(|p| p.id == app.id) {
                     return false;
                 }
@@ -342,6 +346,7 @@ impl DockState {
                     let mut existing = self.items.remove(pos);
                     existing.pinned = true;
                     existing.id = app.id.clone();
+                    existing.name = app.name.clone();
                     let insert_pos = self.pinned_count();
                     self.items.insert(insert_pos, existing);
                     self.config.pinned_apps.push(app);
@@ -461,6 +466,29 @@ impl DockState {
         self.items
             .retain(|item| item.pinned || !item.windows.is_empty());
 
+        // A sync can remove a slot while a mouse button is down. Follow the
+        // original application, never the new occupant of its old slot.
+        if let Some(drag) = &mut self.drag {
+            let target = previous.get(drag.item_index).and_then(|old| {
+                self.items.iter().position(|it| it.id == old.id && it.executable == old.executable)
+            });
+            if let Some(index) = target {
+                drag.item_index = index;
+            } else {
+                self.drag = None;
+            }
+        }
+        if let Some(index) = self.hovered_item {
+            let same = previous.get(index).zip(self.items.get(index)).is_some_and(|(old, new)| {
+                old.id == new.id && old.windows.first().map(|w| (w.hwnd, w.process_id))
+                    == new.windows.first().map(|w| (w.hwnd, w.process_id))
+            });
+            if !same {
+                self.hovered_item = None;
+                self.hover_preview = None;
+            }
+        }
+
         self.items != previous
     }
 
@@ -473,6 +501,9 @@ impl DockState {
         let both_pinned = from < pinned_count && to < pinned_count;
         let both_dynamic = from >= pinned_count && to >= pinned_count;
         if !both_pinned && !both_dynamic {
+            return false;
+        }
+        if both_pinned && self.config.pinned_apps.len() != pinned_count {
             return false;
         }
         let item = self.items.remove(from);
@@ -494,48 +525,24 @@ impl DockState {
 /// (e.g. `"(3) Discord"`, `"Telegram (12)"`, `"微信 (5)"`, `"[2] QQ"`, `"(99+) Slack"`),
 /// inspired by MyDockFinder's chat badges with zero DLL injection.
 pub fn parse_unread_badge(title: &str) -> Option<u32> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let parse_bracketed = |s: &str, open: char, close: char| -> Option<u32> {
-        let inner = s.strip_prefix(open)?.split_once(close)?.0.trim();
-        let digits = inner.strip_suffix('+').unwrap_or(inner);
-        if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let n = digits.parse::<u32>().ok()?;
-        (n > 0).then_some(n)
-    };
-
-    // Leading `(N)`, `[N]`, `（N）`
-    for (o, c) in [('(', ')'), ('[', ']'), ('（', '）')] {
-        if let Some(n) = parse_bracketed(trimmed, o, c) {
-            return Some(n);
-        }
-    }
-
-    // Trailing `(N)`, `[N]`, `（N）`
-    for (o, c) in [('(', ')'), ('[', ']'), ('（', '）')] {
-        if let Some(without_close) = trimmed.strip_suffix(c) {
-            if let Some((_, inner)) = without_close.rsplit_once(o) {
-                let inner = inner.trim();
-                let digits = inner.strip_suffix('+').unwrap_or(inner);
-                if !digits.is_empty()
-                    && digits.len() <= 4
-                    && digits.chars().all(|ch| ch.is_ascii_digit())
-                {
-                    if let Ok(n) = digits.parse::<u32>() {
-                        if n > 0 {
-                            return Some(n);
-                        }
-                    }
+    let title = title.trim();
+    for (open, close) in [('(', ')'), ('[', ']'), ('（', '）')] {
+        let leading = title.strip_prefix(open).and_then(|s| s.split_once(close));
+        let trailing = title.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            .map(|(name, digits)| (digits, name));
+        for (inner, name) in [leading, trailing].into_iter().flatten() {
+            let inner = inner.trim();
+            let digits = inner.strip_suffix('+').unwrap_or(inner);
+            if name.trim().is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
                 }
             }
         }
     }
-
     None
 }
 
@@ -926,5 +933,53 @@ mod tests {
         assert_eq!(parse_unread_badge("Visual Studio Code"), None);
         assert_eq!(parse_unread_badge("(0) Empty"), None);
         assert_eq!(parse_unread_badge("Release (20260)"), None);
+    }
+
+    #[test]
+    fn drag_survives_removal_of_neighbor_and_cancels_on_close() {
+        let mut state = DockState::new(test_config_with_pins(false));
+        let win = |hwnd| WindowInfo {
+            hwnd, process_id: 10, title: "(2) Chat".into(), executable_path: format!("{hwnd}.exe"),
+            is_foreground: false, is_minimized: false,
+        };
+        state.apply(DockEvent::WindowsSynced(vec![win(1), win(2), win(3)]));
+        assert!(!state.apply(DockEvent::ReorderPinned { from: 2, to: 3 }));
+        assert!(!state.apply(DockEvent::ReorderPinned { from: 3, to: usize::MAX }));
+        state.apply(DockEvent::PointerDown { item_index: 4, x: 0.0 });
+        state.apply(DockEvent::PointerMoved { x: 20.0, y: 0.0 });
+        state.apply(DockEvent::WindowsSynced(vec![win(3), win(2)]));
+        assert_eq!(state.drag.unwrap().item_index, 3);
+        assert!(state.apply(DockEvent::ReorderPinned { from: 3, to: 4 }));
+        state.apply(DockEvent::WindowsSynced(vec![win(2), win(3), win(4)]));
+        assert_eq!(state.items[4].windows[0].hwnd, 2);
+        assert_eq!(state.items[4].unread_badge, Some(2));
+        state.apply(DockEvent::WindowsSynced(vec![win(4), win(3)]));
+        assert!(state.drag.is_none());
+        assert_eq!(state.items[4].windows[0].hwnd, 4);
+    }
+
+    #[test]
+    fn badges_require_a_title_and_valid_brackets() {
+        for title in ["(3)", "QQ [3)", "微信（+）", "Slack (12x)", "x (99999)"] {
+            assert_eq!(parse_unread_badge(title), None);
+        }
+    }
+
+    #[test]
+    fn sync_cancels_preview_when_the_source_is_replaced() {
+        let mut state = DockState::new(DockConfig::default());
+        let window = |hwnd| WindowInfo {
+            hwnd, process_id: 42, title: "Browser".into(), executable_path: "browser.exe".into(),
+            is_foreground: true, is_minimized: false,
+        };
+        state.apply(DockEvent::WindowsSynced(vec![window(1)]));
+        state.apply(DockEvent::HoveredItemChanged {
+            item_index: Some(0), anchor_x: 1.0, anchor_y: 2.0,
+        });
+        state.apply(DockEvent::WindowsSynced(vec![window(1)]));
+        assert!(state.hover_preview.is_some());
+        state.apply(DockEvent::WindowsSynced(vec![window(2)]));
+        assert!(state.hover_preview.is_none());
+        assert!(state.hovered_item.is_none());
     }
 }

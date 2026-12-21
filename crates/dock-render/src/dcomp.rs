@@ -388,6 +388,16 @@ impl DockRenderer for DCompRenderer {
                 .CreateSolidColorBrush(&rgba([0.00, 0.47, 0.83, 1.0]), None)
                 .map_err(|e| RenderError::Present(format!("win br brush: {e}")))?;
 
+            let shadow_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.0, 0.0, 0.0, 0.28]), None)
+                .map_err(|e| RenderError::Present(format!("shadow brush: {e}")))?;
+            let badge_bg_brush = ctx
+                .CreateSolidColorBrush(&rgba([1.0, 0.23, 0.19, 0.96]), None)
+                .map_err(|e| RenderError::Present(format!("badge bg brush: {e}")))?;
+            let badge_text_brush = ctx
+                .CreateSolidColorBrush(&rgba([1.0, 1.0, 1.0, 0.98]), None)
+                .map_err(|e| RenderError::Present(format!("badge text brush: {e}")))?;
+
             ctx.BeginDraw();
 
             ctx.Clear(Some(&D2D1_COLOR_F {
@@ -531,16 +541,6 @@ impl DockRenderer for DCompRenderer {
 
             // 2. Draw app icons with subtle ground shadow, pinned/running divider,
             //    active foreground pill indicator, and macOS-style unread badge.
-            let shadow_brush = ctx
-                .CreateSolidColorBrush(&rgba([0.0, 0.0, 0.0, 0.28]), None)
-                .map_err(|e| RenderError::Present(format!("shadow brush: {e}")))?;
-            let badge_bg_brush = ctx
-                .CreateSolidColorBrush(&rgba([1.0, 0.23, 0.19, 0.96]), None)
-                .map_err(|e| RenderError::Present(format!("badge bg brush: {e}")))?;
-            let badge_text_brush = ctx
-                .CreateSolidColorBrush(&rgba([1.0, 1.0, 1.0, 0.98]), None)
-                .map_err(|e| RenderError::Present(format!("badge text brush: {e}")))?;
-
             // Draw subtle separator between pinned shortcuts and dynamic running apps (macOS / MyDockFinder style).
             let pinned_count = items.iter().take_while(|i| i.pinned).count();
             if pinned_count > 0 && pinned_count < layout.items.len() {
