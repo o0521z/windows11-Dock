@@ -83,7 +83,7 @@ pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Resul
             .collect();
 
         unsafe {
-            let _ = ShellExecuteW(
+            let result = ShellExecuteW(
                 None,
                 PCWSTR(open.as_ptr()),
                 PCWSTR(wide.as_ptr()),
@@ -91,6 +91,9 @@ pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Resul
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
+            if result.0 as isize <= 32 {
+                return Err(Win32Error::Api(format!("ShellExecuteW failed: {}", result.0 as isize)));
+            }
         }
         Ok(())
     }
@@ -100,6 +103,35 @@ pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Resul
         let _ = (executable, existing_hwnd);
         Err(Win32Error::UnsupportedPlatform)
     }
+}
+
+#[cfg(windows)]
+pub fn window_matches_process(raw: u64, expected_pid: u32) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(HWND(raw as *mut _), Some(&mut pid));
+    }
+    pid != 0 && pid == expected_pid
+}
+
+#[cfg(any(windows, test))]
+fn click_target(windows: &[(u64, bool)], foreground: u64) -> Option<(u64, bool)> {
+    if foreground != 0 && windows.contains(&(foreground, false)) {
+        return Some((foreground, true));
+    }
+    windows.iter().find(|(_, minimized)| !minimized)
+        .or_else(|| windows.first()).map(|&(hwnd, _)| (hwnd, false))
+}
+
+#[test]
+fn foreground_wins_over_first_window_and_minimized_windows_restore() {
+    let windows = [(1, true), (2, false), (3, false)];
+    assert_eq!(click_target(&windows, 3), Some((3, true)));
+    assert_eq!(click_target(&windows, 0), Some((2, false)));
+    assert_eq!(click_target(&windows[..1], 1), Some((1, false)));
+    assert_eq!(click_target(&[], 0), None);
 }
 
 /// Dock icon click behavior:
@@ -112,39 +144,35 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE,
+            GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow,
+            ShowWindow, SW_MINIMIZE, SW_RESTORE,
         };
 
         if window_hwnds.is_empty() {
+            if executable.is_empty() || executable.starts_with("pid:") {
+                return Err(Win32Error::Api("no launchable path".into()));
+            }
             return launch_or_activate(executable, None);
         }
 
         unsafe {
-            let fg = GetForegroundWindow();
-            let fg_raw = fg.0 as u64;
-            if fg_raw != 0
-                && window_hwnds.contains(&fg_raw)
-                && !IsIconic(fg).as_bool()
-            {
-                let _ = ShowWindow(fg, SW_MINIMIZE);
-                return Ok(());
+            let windows: Vec<_> = window_hwnds.iter().copied().filter_map(|raw| {
+                let h = HWND(raw as *mut _);
+                (raw != 0 && IsWindowVisible(h).as_bool()).then(|| (raw, IsIconic(h).as_bool()))
+            }).collect();
+            let (raw, minimize) = click_target(&windows, GetForegroundWindow().0 as u64)
+                .ok_or_else(|| Win32Error::Api("application window closed".into()))?;
+            let hwnd = HWND(raw as *mut _);
+            if minimize {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                if !SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() != hwnd {
+                    return Err(Win32Error::Api("foreground activation denied".into()));
+                }
             }
-
-            // Prefer restoring/focusing a visible background window, or the first minimized window.
-            let target_raw = window_hwnds
-                .iter()
-                .copied()
-                .find(|&raw| {
-                    let h = HWND(raw as *mut std::ffi::c_void);
-                    !IsIconic(h).as_bool()
-                })
-                .unwrap_or(window_hwnds[0]);
-
-            let hwnd = HWND(target_raw as *mut std::ffi::c_void);
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
         }
         Ok(())
     }

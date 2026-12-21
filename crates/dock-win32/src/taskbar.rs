@@ -21,14 +21,8 @@ pub(crate) static SHELL_WAKE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MANAGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
-pub(crate) fn finish_shell_wake() {
-    if MANAGED.load(Ordering::Acquire) {
-        enforce_native_taskbar_hidden();
-        // A concurrent guard drop must win over a worker finishing late.
-        if !MANAGED.load(Ordering::Acquire) {
-            set_native_taskbar_visible(true);
-        }
-    }
+pub(crate) fn manages_tray() -> bool {
+    MANAGED.load(Ordering::Acquire)
 }
 
 // Monitor bounds followed by its original work rectangle, in physical pixels.
@@ -262,20 +256,16 @@ pub fn set_native_taskbar_visible(visible: bool) {
     #[cfg(windows)]
     unsafe {
         use windows::core::{w, PCWSTR};
-        use windows::Win32::Foundation::COLORREF;
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, FindWindowW, GetWindowLongPtrW, SetLayeredWindowAttributes, ShowWindow,
-            GWL_EXSTYLE, LWA_ALPHA, SW_HIDE, SW_SHOW, WS_EX_LAYERED,
+            FindWindowExW, FindWindowW, ShowWindow, SW_HIDE, SW_SHOW,
         };
 
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
 
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if visible
-                && (GetWindowLongPtrW(primary, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0
-            {
-                // Defense-in-depth: restore full opacity if an invisible UIA wake was interrupted.
-                let _ = SetLayeredWindowAttributes(primary, COLORREF(0), 255, LWA_ALPHA);
+            if visible {
+                // Also runs in dock-watchdog after a crash.
+                crate::sysinfo::restore_tray_layer(primary);
             }
             let _ = ShowWindow(primary, cmd);
         }

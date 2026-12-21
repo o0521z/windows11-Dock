@@ -568,7 +568,14 @@ fn run_event_loop(
                         } else if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             if let Some(item) = state.items.get(idx) {
                                 let hwnds: Vec<u64> =
-                                    item.windows.iter().map(|w| w.hwnd).collect();
+                                    item.windows.iter().filter(|w| {
+                                        dock_win32::window_matches_process(w.hwnd, w.process_id)
+                                    }).map(|w| w.hwnd).collect();
+                                // A stale dynamic item must never relaunch a closed app.
+                                if hwnds.is_empty() && !item.pinned {
+                                    pending_window_resync = Some(Instant::now());
+                                    continue;
+                                }
                                 if hwnds.is_empty() {
                                     physics.trigger_bounce(idx);
                                     needs_redraw = true;
@@ -576,9 +583,8 @@ fn run_event_loop(
                                 if let Err(err) = toggle_or_launch_app(&item.executable, &hwnds) {
                                     warn!(app = %item.name, %err, "toggle/launch failed");
                                 }
-                                pending_window_resync.get_or_insert_with(|| {
-                                    Instant::now() + Duration::from_millis(120)
-                                });
+                                let due = Instant::now() + Duration::from_millis(120);
+                                pending_window_resync = Some(pending_window_resync.unwrap_or(due).min(due));
                             }
                         } else if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)

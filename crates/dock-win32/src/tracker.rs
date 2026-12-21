@@ -42,21 +42,13 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             }
 
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            if !eligible(
+                ex_style & WS_EX_TOOLWINDOW.0 != 0,
+                ex_style & WS_EX_APPWINDOW.0 != 0,
+                ex_style & WS_EX_NOACTIVATE.0 != 0,
+                GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null()),
+            ) {
                 return BOOL(1);
-            }
-            let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
-            if !is_app_window {
-                // Exclude owned dialogs and non-activating floating widgets/overlays
-                // so only genuine running taskbar applications appear on the dock.
-                if (ex_style & WS_EX_NOACTIVATE.0) != 0 {
-                    return BOOL(1);
-                }
-                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                    if !owner.0.is_null() {
-                        return BOOL(1);
-                    }
-                }
             }
 
             let mut class_buf = [0u16; 128];
@@ -156,4 +148,18 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
     {
         Vec::new()
     }
+}
+
+#[cfg(any(windows, test))]
+fn eligible(tool: bool, app: bool, no_activate: bool, owned: bool) -> bool {
+    !tool && (app || (!no_activate && !owned))
+}
+
+#[test]
+fn app_window_overrides_owner_and_noactivate_but_never_toolwindow() {
+    assert!(eligible(false, false, false, false));
+    assert!(!eligible(false, false, false, true));
+    assert!(!eligible(false, false, true, false));
+    assert!(eligible(false, true, true, true));
+    assert!(!eligible(true, true, false, false));
 }

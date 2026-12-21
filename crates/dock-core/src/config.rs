@@ -307,4 +307,16 @@ mod tests {
         assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn schema_three_migrates_once_and_respects_later_opt_in() {
+        let path = std::env::temp_dir().join(format!("dock-{}-v3.toml", std::process::id()));
+        fs::write(&path, "schema_version = 3\n[dock]\nonly_show_minimized = true").unwrap();
+        let mut cfg = DockConfig::load_from_path(&path).unwrap();
+        assert!(!cfg.dock.only_show_minimized);
+        cfg.dock.only_show_minimized = true;
+        cfg.save_to_path(&path).unwrap();
+        assert!(DockConfig::load_from_path(&path).unwrap().dock.only_show_minimized);
+        fs::remove_file(path).unwrap();
+    }
 }

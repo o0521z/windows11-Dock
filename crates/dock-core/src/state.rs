@@ -424,6 +424,9 @@ impl DockState {
                 .iter_mut()
                 .find(|item| normalize_exe_name(&item.executable) == exe_key)
             {
+                if !existing.pinned && self.config.dock.only_show_minimized && !win.is_minimized {
+                    continue;
+                }
                 existing.windows.push(win);
             } else {
                 // When `only_show_minimized` is enabled, unpinned apps appear on the dock
@@ -612,6 +615,20 @@ mod tests {
         ]));
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.items[0].id, "dyn:code.exe");
+    }
+
+    #[test]
+    fn minimized_filter_is_independent_of_window_order() {
+        let mut state = DockState::new(DockConfig::default());
+        state.config.dock.only_show_minimized = true;
+        let window = |hwnd| WindowInfo {
+            hwnd, process_id: 10, title: "Browser".into(), executable_path: "chrome.exe".into(),
+            is_foreground: hwnd == 1, is_minimized: hwnd == 2,
+        };
+        for pair in [[1, 2], [2, 1]] {
+            state.apply(DockEvent::WindowsSynced(pair.map(window).to_vec()));
+            assert_eq!(state.items[0].windows, vec![window(2)]);
+        }
     }
 
     #[test]

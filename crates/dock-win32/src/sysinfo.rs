@@ -463,75 +463,160 @@ fn invoke_shell_tray_button(
     }
 }
 
-/// RAII guard that wakes a hidden `Shell_TrayWnd` at 0% opacity (`WS_EX_LAYERED` + `LWA_ALPHA(0)`)
-/// so Windows 11's XAML Island / UI Automation responds cleanly with **zero visual taskbar flash**.
-/// On `Drop`, hides `Shell_TrayWnd` first and then restores full opacity (`255`) + original ex-style.
+// Only serialize style changes, never hold this lock across UIA or sleeps.
+#[cfg(windows)]
+static TRAY_STYLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Store rollback data on the HWND before mutating it. The watchdog can recover it
+// even if the process aborts. Zero flags mean we added WS_EX_LAYERED ourselves.
+#[cfg(any(windows, test))]
+fn layer_marker(flags: u32, alpha: u8) -> usize {
+    0x57440000 | ((flags as usize) << 8) | alpha as usize
+}
+
+#[cfg(any(windows, test))]
+fn original_layer(marker: usize) -> Option<(u32, u8)> {
+    (marker & !0x3ff == 0x57440000).then_some((((marker >> 8) & 3) as u32, marker as u8))
+}
+
+#[test]
+fn tray_marker_preserves_alpha_and_distinguishes_unmanaged_windows() {
+    assert_eq!(original_layer(0), None);
+    assert_eq!(original_layer(1), None);
+    for flags in 0..=3 {
+        for alpha in [0, 1, 128, 255] {
+            assert_eq!(original_layer(layer_marker(flags, alpha)), Some((flags, alpha)));
+        }
+    }
+}
+
+#[cfg(windows)]
+const WAKE_PROP: windows::core::PCWSTR = windows::core::w!("Windows11Dock.TrayLayer.v1");
+
+#[cfg(windows)]
+pub(crate) unsafe fn restore_tray_layer(hwnd: windows::Win32::Foundation::HWND) {
+    let _style = TRAY_STYLE.lock().unwrap_or_else(|e| e.into_inner());
+    rollback_layer(hwnd);
+}
+
+#[cfg(windows)]
+unsafe fn rollback_layer(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let Some((old_flags, old_alpha)) = original_layer(GetPropW(hwnd, WAKE_PROP).0 as usize) else {
+        return;
+    };
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let bit = WS_EX_LAYERED.0 as isize;
+    if style & bit != 0 {
+        let mut key = COLORREF(0);
+        let mut alpha = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let readable = GetLayeredWindowAttributes(
+            hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags),
+        ).is_ok();
+        // Do not overwrite a new opacity chosen by another taskbar utility.
+        if !readable || (alpha == 0 && flags.0 == (old_flags | LWA_ALPHA.0)) {
+            if old_flags == 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                // Preserve unrelated style changes made while Explorer was awake.
+                let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if current & bit != 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current & !bit);
+                }
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & bit != 0 {
+                    return;
+                }
+            } else if SetLayeredWindowAttributes(
+                hwnd, key, old_alpha, LAYERED_WINDOW_ATTRIBUTES_FLAGS(old_flags),
+            ).is_err() {
+                tracing::warn!("could not restore Explorer opacity");
+                return;
+            }
+        }
+    }
+    let _ = RemovePropW(hwnd, WAKE_PROP);
+}
+
 #[cfg(windows)]
 struct InvisibleTrayWake {
     tray_hwnd: windows::Win32::Foundation::HWND,
-    was_hidden: bool,
-    added_layered: bool,
-    orig_ex_style: isize,
+    active: bool,
 }
 
 #[cfg(windows)]
 impl InvisibleTrayWake {
     unsafe fn acquire(tray_hwnd: windows::Win32::Foundation::HWND) -> Self {
-        use windows::Win32::Foundation::COLORREF;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW,
-            ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SW_SHOWNA, WS_EX_LAYERED,
-        };
+        let _style = TRAY_STYLE.lock().unwrap_or_else(|e| e.into_inner());
+        Self { tray_hwnd, active: Self::begin(tray_hwnd) }
+    }
 
-        let was_hidden = !IsWindowVisible(tray_hwnd).as_bool();
-        let orig_ex_style = GetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE);
-        let mut added_layered = false;
-
-        if was_hidden {
-            if (orig_ex_style & WS_EX_LAYERED.0 as isize) == 0 {
-                let _ = SetWindowLongPtrW(
-                    tray_hwnd,
-                    GWL_EXSTYLE,
-                    orig_ex_style | WS_EX_LAYERED.0 as isize,
-                );
-                added_layered = true;
+    unsafe fn begin(hwnd: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::Foundation::{COLORREF, HANDLE};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if !crate::taskbar::manages_tray() || IsWindowVisible(hwnd).as_bool()
+            || !GetPropW(hwnd, WAKE_PROP).0.is_null()
+        {
+            return false;
+        }
+        use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS};
+        SetLastError(ERROR_SUCCESS);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style == 0 && GetLastError() != ERROR_SUCCESS {
+            return false;
+        }
+        let bit = WS_EX_LAYERED.0 as isize;
+        let mut key = COLORREF(0);
+        let mut alpha = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if style & bit != 0 {
+            // UpdateLayeredWindow surfaces may have no readable constant alpha.
+            // Leave them untouched and try UIA on the hidden window instead.
+            if GetLayeredWindowAttributes(
+                hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags),
+            ).is_err() || !(1..=3).contains(&flags.0) {
+                return false;
             }
-            // Make Shell_TrayWnd 100% transparent BEFORE showing it so the user sees ZERO flash!
-            let _ = SetLayeredWindowAttributes(tray_hwnd, COLORREF(0), 0, LWA_ALPHA);
-            let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
         }
-
-        Self {
-            tray_hwnd,
-            was_hidden,
-            added_layered,
-            orig_ex_style,
+        let marker = HANDLE(layer_marker(flags.0, alpha) as *mut _);
+        if SetPropW(hwnd, WAKE_PROP, Some(marker)).is_err() {
+            return false;
         }
+        if style & bit == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | bit);
+        }
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & bit == 0
+            || SetLayeredWindowAttributes(hwnd, key, 0, flags | LWA_ALPHA).is_err()
+            || !crate::taskbar::manages_tray()
+        {
+            rollback_layer(hwnd);
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        true
     }
 
     fn was_hidden(&self) -> bool {
-        self.was_hidden
+        self.active
     }
 }
 
 #[cfg(windows)]
 impl Drop for InvisibleTrayWake {
     fn drop(&mut self) {
-        if !self.was_hidden {
+        if !self.active {
             return;
         }
+        let _style = TRAY_STYLE.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            use windows::Win32::Foundation::COLORREF;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
-            };
-
-            // Hide first while still alpha=0, then restore opacity/ex-style so it never flashes.
-            crate::taskbar::finish_shell_wake();
-            let _ = SetLayeredWindowAttributes(self.tray_hwnd, COLORREF(0), 255, LWA_ALPHA);
-            if self.added_layered {
-                let _ = SetWindowLongPtrW(self.tray_hwnd, GWL_EXSTYLE, self.orig_ex_style);
+            use windows::Win32::UI::WindowsAndMessaging::{GetPropW, ShowWindow, SW_HIDE};
+            if original_layer(GetPropW(self.tray_hwnd, WAKE_PROP).0 as usize).is_none() {
+                return;
             }
+            if crate::taskbar::manages_tray() {
+                let _ = ShowWindow(self.tray_hwnd, SW_HIDE);
+            }
+            rollback_layer(self.tray_hwnd);
         }
     }
 }
