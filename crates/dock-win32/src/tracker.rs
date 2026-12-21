@@ -15,12 +15,13 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
+            EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW,
             GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
             WS_EX_TOOLWINDOW,
         };
 
         struct Collector {
+            own_pid: u32,
             foreground: HWND,
             windows: Vec<WindowInfo>,
         }
@@ -35,6 +36,23 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
                 return BOOL(1);
+            }
+
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, &mut class_buf);
+            if class_len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "TopLevelWindowForOverflowXamlIsland"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    return BOOL(1);
+                }
             }
 
             // Skip cloaked UWP background / other-virtual-desktop windows.
@@ -60,14 +78,12 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
 
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 {
+            if pid == 0 || pid == collector.own_pid {
                 return BOOL(1);
             }
-            let executable_path = query_process_path(pid).unwrap_or_default();
-
-            if executable_path.is_empty() {
-                return BOOL(1);
-            }
+            // Keep elevated/Administrator windows even if OpenProcess returns ACCESS_DENIED.
+            let executable_path =
+                query_process_path(pid).unwrap_or_else(|| format!("pid:{pid}"));
 
             collector.windows.push(WindowInfo {
                 hwnd: hwnd.0 as u64,
@@ -94,10 +110,16 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             let _ = CloseHandle(handle);
             res.ok()?;
             let len = (size as usize).min(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
+            let path = String::from_utf16_lossy(&buf[..len]);
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
         }
 
         let mut collector = Collector {
+            own_pid: std::process::id(),
             foreground: unsafe { GetForegroundWindow() },
             windows: Vec::new(),
         };
@@ -117,4 +139,3 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
         Vec::new()
     }
 }
-

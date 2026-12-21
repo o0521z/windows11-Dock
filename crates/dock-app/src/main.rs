@@ -382,7 +382,8 @@ fn run_event_loop(
         use dock_win32::launcher::{LauncherEvent, LauncherKeyOutcome};
         use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
         use dock_win32::sysinfo::{
-            is_cursor_at_bottom_edge, lock_workstation, monitor_at_cursor, set_start_with_windows,
+            cursor_pos, is_cursor_at_bottom_edge, lock_workstation, monitor_at_cursor,
+            set_start_with_windows,
         };
         use dock_win32::window::WindowUiEvent;
         use std::time::{Duration, Instant};
@@ -394,6 +395,7 @@ fn run_event_loop(
         let mut last_tick = Instant::now();
         let mut last_slow_poll = Instant::now();
         let mut last_edge_poll = Instant::now();
+        let mut pending_window_resync: Option<Instant> = None;
         let mut retry_frame = false;
         let mut needs_redraw = true;
         let mut current_search_results: Vec<SearchResult> = Vec::new();
@@ -853,6 +855,9 @@ fn run_event_loop(
                     warm_icons(state, icons);
                     needs_redraw = true;
                 }
+                // Schedule a follow-up sync 260ms later so Windows minimize animations finish
+                // and `IsIconic(hwnd)` reflects the final minimized state cleanly.
+                pending_window_resync = Some(Instant::now() + Duration::from_millis(260));
                 let maximized =
                     is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
                 if state.apply(DockEvent::MaximizedChanged(maximized)) {
@@ -870,10 +875,51 @@ fn run_event_loop(
             let dt = (now - last_tick).as_secs_f32();
             last_tick = now;
 
-            // 4. Auto-hide bottom edge reveal, maximized-window check, & FollowCursor relocation.
+            if pending_window_resync.is_some_and(|due| now >= due) {
+                pending_window_resync = None;
+                let open_windows = enumerate_user_windows();
+                if state.apply(DockEvent::WindowsSynced(open_windows)) {
+                    warm_icons(state, icons);
+                    needs_redraw = true;
+                }
+            }
+
+            // 4. Auto-hide bottom edge reveal, wake-collapse cursor guard, maximized check, & FollowCursor.
             if now.duration_since(last_edge_poll) >= Duration::from_millis(120) {
                 last_edge_poll = now;
                 needs_redraw |= retry_frame;
+
+                // Deterministically collapse a wake-revealed dock when the cursor leaves the dock
+                // area (even if Windows drops WM_MOUSELEAVE on WS_EX_NOACTIVATE popups).
+                if (state.wake_revealed || state.pointer_pos.is_some()) && state.drag.is_none() {
+                    if let Some((sx, sy)) = cursor_pos() {
+                        let cx = (sx - window.origin_x) as f32;
+                        let cy = (sy - window.origin_y) as f32;
+                        let dock_left = last_frame.dock_left.min(last_frame.wake_hit.left) - 28.0;
+                        let dock_right = (last_frame.dock_left + last_frame.dock_width)
+                            .max(last_frame.wake_hit.left + last_frame.wake_hit.width)
+                            + 28.0;
+                        let surface_h = window.height as f32;
+                        let resting_top = (surface_h
+                            - last_frame.dock_height
+                            - state.config.dock.bottom_margin
+                            - 44.0)
+                            .max(0.0);
+                        let dock_top = (last_frame.dock_top - 44.0).min(resting_top).max(0.0);
+                        let dock_bottom = window.height as f32 + 6.0;
+                        let inside = cx >= dock_left
+                            && cx <= dock_right
+                            && cy >= dock_top
+                            && cy <= dock_bottom;
+                        if !inside && state.apply(DockEvent::PointerLeft) {
+                            physics.set_hidden_progress(state.is_hidden());
+                            if let Some(p) = preview.as_mut() {
+                                p.hide();
+                            }
+                            needs_redraw = true;
+                        }
+                    }
+                }
 
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
                     && state.pointer_pos.is_none()
@@ -925,6 +971,13 @@ fn run_event_loop(
 
                 if let Some(guard) = taskbar_guard.as_ref() {
                     let _ = guard.ensure_hidden();
+                }
+
+                // Periodic self-healing window sync so minimized/restored apps never go stale.
+                let open_windows = enumerate_user_windows();
+                if state.apply(DockEvent::WindowsSynced(open_windows)) {
+                    warm_icons(state, icons);
+                    needs_redraw = true;
                 }
 
                 let fullscreen = is_fullscreen_app_active();

@@ -115,6 +115,25 @@ fn edge_excludes_adjacent_monitors() {
     assert!(!at_edge(m, -1, -5, 4));
 }
 
+/// Returns the current global cursor position in physical screen coordinates.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return Some((pt.x, pt.y));
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Checks whether the desktop cursor is touching the bottom `edge_px` trigger strip
 /// of the current monitor (used to glide up an auto-hidden dock).
 pub fn is_cursor_at_bottom_edge(monitor: crate::MonitorRect, edge_px: i32) -> bool {
@@ -242,75 +261,236 @@ pub fn lock_workstation() {
     }
 }
 
-/// Sends a Windows-key shortcut (`Win + key_vk`) via `SendInput`.
+/// Sends a single key press or release with proper hardware scan code and extended flag.
 #[cfg(windows)]
-fn send_win_chord(key_vk: u16) {
+fn send_vk(vk: u16, up: bool, extended: bool) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-        VK_LWIN,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
     };
 
-    let make = |vk: VIRTUAL_KEY, up: bool| INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+    let input = [INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
                 ..Default::default()
             },
         },
-    };
-
-    let inputs = [
-        make(VK_LWIN, false),
-        make(VIRTUAL_KEY(key_vk), false),
-        make(VIRTUAL_KEY(key_vk), true),
-        make(VK_LWIN, true),
-    ];
+    }];
     unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let _ = SendInput(&input, std::mem::size_of::<INPUT>() as i32);
     }
 }
 
-/// Triggers Windows 11 Start Menu (`VK_LWIN`).
+/// Sends a Windows-key shortcut (`Win + key_vk`) with `KEYEVENTF_EXTENDEDKEY` and clean spacing.
+#[cfg(windows)]
+fn send_win_chord(key_vk: u16) {
+    use std::time::Duration;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+
+    send_vk(VK_LWIN.0, false, true);
+    std::thread::sleep(Duration::from_millis(25));
+    send_vk(key_vk, false, false);
+    std::thread::sleep(Duration::from_millis(25));
+    send_vk(key_vk, true, false);
+    std::thread::sleep(Duration::from_millis(20));
+    send_vk(VK_LWIN.0, true, true);
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum TaskbarUiaTarget {
+    Start,
+    Search,
+    HiddenTrayOverflow,
+}
+
+/// Invokes a native Windows 11 XAML taskbar button directly through Microsoft UI Automation
+/// (`IUIAutomation`), which works reliably even when `Shell_TrayWnd` is hidden/auto-hidden
+/// and even when an elevated (Administrator) window currently holds foreground focus.
+#[cfg(windows)]
+fn invoke_shell_tray_button(
+    tray_hwnd: windows::Win32::Foundation::HWND,
+    target: TaskbarUiaTarget,
+) -> bool {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+        IUIAutomationTogglePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_TogglePatternId,
+    };
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let result = (|| -> bool {
+            let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return false;
+            };
+            let Ok(root) = uia.ElementFromHandle(tray_hwnd) else {
+                return false;
+            };
+            let Ok(btn_cond) = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0 as i32),
+            ) else {
+                return false;
+            };
+            let Ok(buttons) = root.FindAll(TreeScope_Descendants, &btn_cond) else {
+                return false;
+            };
+            let count = buttons.Length().unwrap_or(0);
+
+            let mut fallback_el: Option<IUIAutomationElement> = None;
+            let mut best_el: Option<IUIAutomationElement> = None;
+
+            for i in 0..count {
+                let Ok(el) = buttons.GetElement(i) else {
+                    continue;
+                };
+                let auto_id = el
+                    .CurrentAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let name = el
+                    .CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let name_lower = name.to_ascii_lowercase();
+
+                match target {
+                    TaskbarUiaTarget::Start => {
+                        if auto_id == "StartButton" {
+                            best_el = Some(el);
+                            break;
+                        }
+                    }
+                    TaskbarUiaTarget::Search => {
+                        if auto_id == "SearchButton"
+                            || auto_id == "SearchBox"
+                            || name == "搜索"
+                            || name == "搜尋"
+                            || name_lower == "search"
+                        {
+                            best_el = Some(el);
+                            break;
+                        }
+                    }
+                    TaskbarUiaTarget::HiddenTrayOverflow => {
+                        let is_chevron_name = name.contains("隐藏")
+                            || name.contains("隱藏")
+                            || name_lower.contains("hidden")
+                            || name_lower.contains("overflow")
+                            || name_lower.contains("chevron");
+                        if auto_id == "OverflowButton"
+                            || auto_id == "SystemTray.ShowHiddenIconsButton"
+                            || auto_id == "1502"
+                            || is_chevron_name
+                        {
+                            best_el = Some(el);
+                            break;
+                        }
+                        if auto_id == "SystemTrayIcon" && fallback_el.is_none() {
+                            fallback_el = Some(el);
+                        }
+                    }
+                }
+            }
+
+            let Some(el) = best_el.or(fallback_el) else {
+                return false;
+            };
+            if let Ok(invoke) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                if invoke.Invoke().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(toggle) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                if toggle.Toggle().is_ok() {
+                    return true;
+                }
+            }
+            false
+        })();
+
+        if com_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// Triggers Windows 11 Start Menu via UI Automation with extended `VK_LWIN` fallback.
 pub fn open_start_menu() {
     #[cfg(windows)]
-    unsafe {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
-        };
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_LWIN,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_LWIN,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-        ];
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    {
+        let _ = std::thread::Builder::new()
+            .name("dock-shell-start".into())
+            .spawn(|| unsafe {
+                use std::time::Duration;
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    FindWindowW, IsWindowVisible, ShowWindow, SW_SHOWNA,
+                };
+
+                let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else {
+                    return;
+                };
+                let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+                let was_hidden = primary_tray
+                    .map(|h| !IsWindowVisible(h).as_bool())
+                    .unwrap_or(false);
+                let mut invoked = false;
+                if let Some(tray_hwnd) = primary_tray {
+                    if was_hidden {
+                        let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    invoked = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::Start);
+                }
+                if !invoked {
+                    send_vk(VK_LWIN.0, false, true);
+                    std::thread::sleep(Duration::from_millis(25));
+                    send_vk(VK_LWIN.0, true, true);
+                }
+                std::thread::sleep(Duration::from_millis(160));
+                if was_hidden {
+                    crate::taskbar::finish_shell_wake();
+                }
+            });
     }
 }
 
 /// Helper that momentarily reveals `Shell_TrayWnd` (if hidden) while firing a Windows Shell chord.
 #[cfg(windows)]
-fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
+fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option<TaskbarUiaTarget>) {
     use std::time::Duration;
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsWindowVisible, ShowWindow, SW_SHOWNA,
+        FindWindowW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_SHOWNA,
     };
 
     let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
@@ -319,12 +499,23 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
         let was_hidden = primary_tray
             .map(|h| !IsWindowVisible(h).as_bool())
             .unwrap_or(false);
+        let mut invoked = false;
         if let Some(tray_hwnd) = primary_tray {
             if was_hidden {
                 let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if let Some(target) = uia_target {
+                invoked = invoke_shell_tray_button(tray_hwnd, target);
+            }
+            if !invoked {
+                let _ = SetForegroundWindow(tray_hwnd);
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
-        send_win_chord(key_vk);
+        if !invoked {
+            send_win_chord(key_vk);
+        }
         std::thread::sleep(Duration::from_millis(wait_ms));
         if was_hidden {
             crate::taskbar::finish_shell_wake();
@@ -332,14 +523,15 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64) {
     }
 }
 
-/// Opens Windows 11 Search (`Win + S`) on a background thread so the UI loop never blocks
-/// (avoiding the Windows blue busy cursor spinner).
+/// Opens Windows 11 Search via UI Automation (`SearchButton`) with timed `Win + S` fallback.
 pub fn open_windows_search() {
     #[cfg(windows)]
     {
         let _ = std::thread::Builder::new()
             .name("dock-shell-search".into())
-            .spawn(|| send_shell_chord_with_tray_wake(b'S' as u16, 110));
+            .spawn(|| {
+                send_shell_chord_with_tray_wake(b'S' as u16, 220, Some(TaskbarUiaTarget::Search))
+            });
     }
 }
 
@@ -349,13 +541,14 @@ pub fn open_notification_center() {
     {
         let _ = std::thread::Builder::new()
             .name("dock-shell-notify".into())
-            .spawn(|| send_shell_chord_with_tray_wake(b'N' as u16, 110));
+            .spawn(|| send_shell_chord_with_tray_wake(b'N' as u16, 220, None));
     }
 }
 
 /// Toggles Windows 11's native Hidden System Tray Icons overflow flyout
 /// (`TopLevelWindowForOverflowXamlIsland`) positioned cleanly above `(anchor_screen_x, anchor_screen_y)`.
-/// Executes on a short-lived worker thread so sleeping for XAML realization never stalls the dock UI.
+/// Uses UI Automation (`IUIAutomation`) first so it works even when `Shell_TrayWnd` is hidden
+/// or an elevated Administrator window has foreground focus, with `Win+B -> Space` fallback.
 pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
     #[cfg(windows)]
     {
@@ -364,18 +557,36 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
             .spawn(move || unsafe {
                 use std::time::Duration;
                 use windows::core::{w, PCWSTR};
-                use windows::Win32::Foundation::RECT;
-                use windows::Win32::UI::Input::KeyboardAndMouse::{
-                    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                    VK_SPACE,
-                };
+                use windows::Win32::Foundation::{HWND, RECT};
+                use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
                 use windows::Win32::UI::WindowsAndMessaging::{
                     FindWindowW, GetWindowRect, IsWindowVisible, SetForegroundWindow, SetWindowPos,
-                    ShowWindow, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
+                    ShowWindow, ShowWindowAsync, HWND_TOPMOST, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+                    SW_SHOWNA,
                 };
 
                 let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else { return };
                 let overflow_class = w!("TopLevelWindowForOverflowXamlIsland");
+
+                let position_overflow = |overflow: HWND| {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(overflow, &mut rc).is_ok() {
+                        let w = (rc.right - rc.left).max(120);
+                        let h = (rc.bottom - rc.top).max(80);
+                        let left = (anchor_screen_x - w / 2).max(8);
+                        let top = (anchor_screen_y - h - 24).max(8);
+                        let _ = SetWindowPos(
+                            overflow,
+                            Some(HWND_TOPMOST),
+                            left,
+                            top,
+                            0,
+                            0,
+                            SWP_NOSIZE,
+                        );
+                    }
+                    let _ = SetForegroundWindow(overflow);
+                };
 
                 // 1. If the overflow popup already exists and is visible, close it cleanly.
                 if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
@@ -385,8 +596,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                     }
                 }
 
-                // 2. Temporarily reveal Shell_TrayWnd long enough for Windows 11's native Win+B -> Space
-                //    to materialize and open the authentic XAML hidden-icons flyout with full right-click support.
+                // 2. Wake Shell_TrayWnd momentarily so its XAML Island chevron is live.
                 let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
                 let was_hidden = primary_tray
                     .map(|h| !IsWindowVisible(h).as_bool())
@@ -395,71 +605,66 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 if let Some(tray_hwnd) = primary_tray {
                     if was_hidden {
                         let _ = ShowWindow(tray_hwnd, SW_SHOWNA);
+                        std::thread::sleep(Duration::from_millis(35));
                     }
                 }
 
-                send_win_chord(b'B' as u16);
-                std::thread::sleep(Duration::from_millis(60));
+                // 3. Primary strategy: invoke the hidden-icons chevron directly via UI Automation.
+                let mut invoked = primary_tray
+                    .map(|h| invoke_shell_tray_button(h, TaskbarUiaTarget::HiddenTrayOverflow))
+                    .unwrap_or(false);
 
-                let space_inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_SPACE,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_SPACE,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                let _ = SendInput(&space_inputs, std::mem::size_of::<INPUT>() as i32);
+                // 4. Fallback strategy: focus tray and send extended Win+B -> Space.
+                if !invoked {
+                    if let Some(tray_hwnd) = primary_tray {
+                        let _ = SetForegroundWindow(tray_hwnd);
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    send_win_chord(b'B' as u16);
+                    std::thread::sleep(Duration::from_millis(80));
+                    send_vk(VK_SPACE.0, false, false);
+                    std::thread::sleep(Duration::from_millis(25));
+                    send_vk(VK_SPACE.0, true, false);
+                    invoked = true;
+                }
 
-                // Wait briefly for Windows 11 XAML overflow island to materialize, then anchor it above our Dock.
-                for _ in 0..8 {
-                    std::thread::sleep(Duration::from_millis(35));
-                    if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                        if IsWindowVisible(overflow).as_bool() {
-                            let mut rc = RECT::default();
-                            if GetWindowRect(overflow, &mut rc).is_ok() {
-                                let w = (rc.right - rc.left).max(120);
-                                let h = (rc.bottom - rc.top).max(80);
-                                let left = (anchor_screen_x - w / 2).max(8);
-                                let top = (anchor_screen_y - h - 26).max(8);
-                                let _ = SetWindowPos(
-                                    overflow,
-                                    Some(HWND_TOPMOST),
-                                    left,
-                                    top,
-                                    0,
-                                    0,
-                                    SWP_NOSIZE,
-                                );
+                // 5. Wait for Windows 11's XAML overflow island to materialize, then anchor it above our Dock.
+                let mut opened = false;
+                if invoked {
+                    for _ in 0..14 {
+                        std::thread::sleep(Duration::from_millis(30));
+                        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+                            if IsWindowVisible(overflow).as_bool() {
+                                position_overflow(overflow);
+                                opened = true;
+                                break;
                             }
-                            let _ = SetForegroundWindow(overflow);
-                            break;
                         }
                     }
                 }
 
-                // Re-hide native Shell_TrayWnd while leaving TopLevelWindowForOverflowXamlIsland open.
-                if was_hidden {
-                    crate::taskbar::finish_shell_wake();
+                // 6. Last-resort fallback: if TopLevelWindowForOverflowXamlIsland exists but stayed hidden,
+                //    kickstart it with ShowWindowAsync and position it cleanly above our Dock.
+                if !opened {
+                    if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+                        let _ = ShowWindowAsync(overflow, SW_SHOW);
+                        std::thread::sleep(Duration::from_millis(45));
+                        position_overflow(overflow);
+                        opened = IsWindowVisible(overflow).as_bool();
+                    }
                 }
-                // Fallback: if overflow already existed but stayed hidden, show it directly.
-                if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                    if !IsWindowVisible(overflow).as_bool() {
-                        let _ = ShowWindow(overflow, SW_SHOW);
-                        let _ = SetForegroundWindow(overflow);
+
+                // 7. Re-hide native Shell_TrayWnd while preserving the open overflow flyout.
+                if was_hidden {
+                    std::thread::sleep(Duration::from_millis(60));
+                    crate::taskbar::finish_shell_wake();
+                    if opened {
+                        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
+                            if !IsWindowVisible(overflow).as_bool() {
+                                let _ = ShowWindow(overflow, SW_SHOW);
+                                position_overflow(overflow);
+                            }
+                        }
                     }
                 }
             });
