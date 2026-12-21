@@ -22,9 +22,11 @@ pub struct SystemMetrics {
 /// Local calendar clock snapshot supplied by `dock-win32::GetLocalTime` (or fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalClock {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
     pub hour: u8,
     pub minute: u8,
-    pub day: u8,
     /// `0 = Sun, 1 = Mon, ..., 6 = Sat`
     pub weekday: u8,
 }
@@ -32,9 +34,11 @@ pub struct LocalClock {
 impl Default for LocalClock {
     fn default() -> Self {
         Self {
+            year: 2026,
+            month: 1,
+            day: 1,
             hour: 0,
             minute: 0,
-            day: 1,
             weekday: 1,
         }
     }
@@ -59,6 +63,8 @@ pub enum WidgetAction {
     OpenStartMenu,
     OpenWindowsSearch,
     ToggleTrayOverflow,
+    TriggerPixPinScreenshot,
+    OpenInputMethodSwitcher,
     OpenNotificationCenter,
     MediaPlayPause,
     VolumeMuteToggle,
@@ -81,6 +87,7 @@ pub struct WidgetContext {
     pub now_unix_secs: u64,
     pub utc_offset_secs: i32,
     pub local_clock: Option<LocalClock>,
+    pub ime_label: Option<String>,
     pub metrics: SystemMetrics,
     pub now_playing: Option<NowPlayingInfo>,
 }
@@ -111,4 +118,3 @@ pub trait Widget: Send + Sync {
         WidgetAction::None
     }
 }
-

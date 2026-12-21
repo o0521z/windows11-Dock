@@ -14,15 +14,12 @@ pub struct DockMenuFlags {
 }
 
 /// Displays a native Win32 popup menu at `(screen_x, screen_y)`.
-///
-/// If `item_context` is `Some((is_pinned, is_running))`, icon actions appear at the top;
-/// Dock appearance & behavior settings are always accessible below so users can configure
-/// the dock directly with a single right-click (matching Astradock's UX).
+/// `item_context` is `Some((is_pinned, is_running, can_pin))` when clicking an app icon.
 pub fn show_dock_context_menu(
     owner_raw_hwnd: usize,
     screen_x: i32,
     screen_y: i32,
-    item_context: Option<(bool, bool)>,
+    item_context: Option<(bool, bool, bool)>,
     flags: DockMenuFlags,
 ) -> Option<ContextMenuAction> {
     #[cfg(windows)]
@@ -51,7 +48,7 @@ pub fn show_dock_context_menu(
 
         let menu = CreatePopupMenu().ok()?;
 
-        if let Some((is_pinned, is_running)) = item_context {
+        if let Some((is_pinned, is_running, can_pin)) = item_context {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -62,16 +59,18 @@ pub fn show_dock_context_menu(
                     w!("打开应用")
                 },
             );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_PIN,
-                if is_pinned {
-                    w!("从 Dock 取消固定")
-                } else {
-                    w!("固定到 Dock")
-                },
-            );
+            if can_pin || is_pinned {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_TOGGLE_PIN,
+                    if is_pinned {
+                        w!("从 Dock 栏中移除")
+                    } else {
+                        w!("保留在 Dock 栏中")
+                    },
+                );
+            }
             if is_running {
                 let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ALL, w!("关闭窗口"));
             }

@@ -214,7 +214,7 @@ impl DockState {
                 changed
             }
             DockEvent::PointerDown { item_index, x } => {
-                if item_index < self.pinned_count() {
+                if item_index < self.items.len() {
                     self.drag = Some(DragState {
                         item_index,
                         start_x: x,
@@ -414,11 +414,14 @@ impl DockState {
 
         for item in &mut self.items {
             item.windows.clear();
+            item.unread_badge = None;
         }
-        self.items.retain(|item| item.pinned);
 
+        // Preserve the exact existing order of BOTH pinned and running apps so clicking
+        // between apps never shuffles icons based on Z-order / MRU. New apps append at the end.
         for win in windows {
             let exe_key = normalize_exe_name(&win.executable_path);
+            let win_badge = parse_unread_badge(&win.title);
             if let Some(existing) = self
                 .items
                 .iter_mut()
@@ -426,6 +429,10 @@ impl DockState {
             {
                 if !existing.pinned && self.config.dock.only_show_minimized && !win.is_minimized {
                     continue;
+                }
+                if let Some(count) = win_badge {
+                    existing.unread_badge =
+                        Some(existing.unread_badge.unwrap_or(0).saturating_add(count));
                 }
                 existing.windows.push(win);
             } else {
@@ -445,23 +452,35 @@ impl DockState {
                     executable: win.executable_path.clone(),
                     pinned: false,
                     windows: vec![win],
-                    unread_badge: None,
+                    unread_badge: win_badge,
                 });
             }
         }
+
+        // Remove unpinned apps only after they have no remaining matching windows.
+        self.items
+            .retain(|item| item.pinned || !item.windows.is_empty());
 
         self.items != previous
     }
 
     fn reorder_pinned(&mut self, from: usize, to: usize) -> bool {
         let pinned_count = self.pinned_count();
-        if from >= pinned_count || to >= pinned_count || from == to {
+        if from == to || from >= self.items.len() || to >= self.items.len() {
+            return false;
+        }
+        // Pinned items reorder within [0..pinned_count); running apps reorder within [pinned_count..len).
+        let both_pinned = from < pinned_count && to < pinned_count;
+        let both_dynamic = from >= pinned_count && to >= pinned_count;
+        if !both_pinned && !both_dynamic {
             return false;
         }
         let item = self.items.remove(from);
         self.items.insert(to, item);
-        let cfg_item = self.config.pinned_apps.remove(from);
-        self.config.pinned_apps.insert(to, cfg_item);
+        if both_pinned {
+            let cfg_item = self.config.pinned_apps.remove(from);
+            self.config.pinned_apps.insert(to, cfg_item);
+        }
         if let Some(drag) = &mut self.drag {
             if drag.item_index == from {
                 drag.item_index = to;
@@ -469,6 +488,55 @@ impl DockState {
         }
         true
     }
+}
+
+/// Extracts a leading or trailing unread notification badge count from a window title
+/// (e.g. `"(3) Discord"`, `"Telegram (12)"`, `"微信 (5)"`, `"[2] QQ"`, `"(99+) Slack"`),
+/// inspired by MyDockFinder's chat badges with zero DLL injection.
+pub fn parse_unread_badge(title: &str) -> Option<u32> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parse_bracketed = |s: &str, open: char, close: char| -> Option<u32> {
+        let inner = s.strip_prefix(open)?.split_once(close)?.0.trim();
+        let digits = inner.strip_suffix('+').unwrap_or(inner);
+        if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = digits.parse::<u32>().ok()?;
+        (n > 0).then_some(n)
+    };
+
+    // Leading `(N)`, `[N]`, `（N）`
+    for (o, c) in [('(', ')'), ('[', ']'), ('（', '）')] {
+        if let Some(n) = parse_bracketed(trimmed, o, c) {
+            return Some(n);
+        }
+    }
+
+    // Trailing `(N)`, `[N]`, `（N）`
+    for (o, c) in [('(', ')'), ('[', ']'), ('（', '）')] {
+        if let Some(without_close) = trimmed.strip_suffix(c) {
+            if let Some((_, inner)) = without_close.rsplit_once(o) {
+                let inner = inner.trim();
+                let digits = inner.strip_suffix('+').unwrap_or(inner);
+                if !digits.is_empty()
+                    && digits.len() <= 4
+                    && digits.chars().all(|ch| ch.is_ascii_digit())
+                {
+                    if let Ok(n) = digits.parse::<u32>() {
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn normalize_exe_name(path: &str) -> String {
@@ -808,5 +876,55 @@ mod tests {
         for i in pinned_count..state.items.len() {
             assert!(!state.items[i].pinned);
         }
+    }
+
+    #[test]
+    fn running_app_order_stays_fixed_when_focus_changes_until_manual_drag() {
+        let mut state = DockState::new(DockConfig::default());
+        let wechat = WindowInfo {
+            hwnd: 1,
+            process_id: 10,
+            title: "微信".into(),
+            executable_path: r"C:\Apps\WeChat.exe".into(),
+            is_foreground: true,
+            is_minimized: false,
+        };
+        let chrome = WindowInfo {
+            hwnd: 2,
+            process_id: 20,
+            title: "Google Chrome".into(),
+            executable_path: r"C:\Apps\chrome.exe".into(),
+            is_foreground: false,
+            is_minimized: false,
+        };
+        state.apply(DockEvent::WindowsSynced(vec![wechat.clone(), chrome.clone()]));
+        assert_eq!(state.items[0].id, "dyn:wechat.exe");
+        assert_eq!(state.items[1].id, "dyn:chrome.exe");
+
+        // When Chrome becomes foreground, EnumWindows reports Chrome before WeChat;
+        // Dock icon positions must NOT jump around automatically!
+        let mut chrome_fg = chrome;
+        chrome_fg.is_foreground = true;
+        let mut wechat_bg = wechat;
+        wechat_bg.is_foreground = false;
+        state.apply(DockEvent::WindowsSynced(vec![chrome_fg, wechat_bg]));
+        assert_eq!(state.items[0].id, "dyn:wechat.exe");
+        assert_eq!(state.items[1].id, "dyn:chrome.exe");
+
+        // Manual drag reorder moves Chrome ahead of WeChat and persists across future syncs.
+        assert!(state.apply(DockEvent::ReorderPinned { from: 1, to: 0 }));
+        assert_eq!(state.items[0].id, "dyn:chrome.exe");
+        assert_eq!(state.items[1].id, "dyn:wechat.exe");
+    }
+
+    #[test]
+    fn parses_unread_badges_from_chat_window_titles() {
+        assert_eq!(parse_unread_badge("(3) Discord"), Some(3));
+        assert_eq!(parse_unread_badge("Telegram (12)"), Some(12));
+        assert_eq!(parse_unread_badge("微信（5）"), Some(5));
+        assert_eq!(parse_unread_badge("[99+] Slack"), Some(99));
+        assert_eq!(parse_unread_badge("Visual Studio Code"), None);
+        assert_eq!(parse_unread_badge("(0) Empty"), None);
+        assert_eq!(parse_unread_badge("Release (20260)"), None);
     }
 }

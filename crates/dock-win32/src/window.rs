@@ -14,6 +14,7 @@ pub enum WindowUiEvent {
     PointerLeft,
     LeftDown { x: f32, y: f32 },
     LeftUp { x: f32, y: f32 },
+    MiddleClick { x: f32, y: f32 },
     MouseWheel { x: f32, y: f32, delta: i32 },
     RightClick {
         x: f32,
@@ -222,8 +223,9 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostQuitMessage, RegisterClassW,
             SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
             HTTRANSPARENT, SW_SHOWNOACTIVATE, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         };
 
         const HOTKEY_TOGGLE_DOCK: i32 = 1;
@@ -298,6 +300,11 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
                     WM_LBUTTONUP => {
                         let (x, y) = unpack_xy(lparam);
                         let _ = state.tx.send(WindowUiEvent::LeftUp { x, y });
+                        return LRESULT(0);
+                    }
+                    WM_MBUTTONUP => {
+                        let (x, y) = unpack_xy(lparam);
+                        let _ = state.tx.send(WindowUiEvent::MiddleClick { x, y });
                         return LRESULT(0);
                     }
                     WM_MOUSEWHEEL => {
@@ -490,4 +497,3 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         })
     }
 }
-

@@ -3,7 +3,9 @@
 //! Built-in 100% Safe Rust widgets for the 3-zone dock bar.
 
 pub mod clock;
+pub mod ime;
 pub mod media;
+pub mod pixpin;
 pub mod search;
 pub mod start;
 pub mod sysmon;
@@ -13,19 +15,23 @@ pub mod volume;
 use dock_core::Widget;
 
 pub use clock::ClockWidget;
+pub use ime::ImeWidget;
 pub use media::MediaWidget;
+pub use pixpin::PixPinWidget;
 pub use search::SearchWidget;
 pub use start::StartWidget;
 pub use sysmon::SystemMonitorWidget;
 pub use tray::TrayWidget;
 pub use volume::VolumeWidget;
 
-/// Creates a widget instance by config ID (`"start"`, `"search"`, `"tray"`, `"clock"`, `"sysmon"`, `"media"`, `"volume"`).
+/// Creates a widget instance by config ID (`"start"`, `"search"`, `"tray"`, `"pixpin"`, `"ime"`, `"clock"`, `"sysmon"`, `"media"`, `"volume"`).
 pub fn create_widget(id: &str) -> Option<Box<dyn Widget>> {
     match id {
         "start" => Some(Box::new(StartWidget)),
         "search" => Some(Box::new(SearchWidget)),
         "tray" => Some(Box::new(TrayWidget)),
+        "pixpin" => Some(Box::new(PixPinWidget)),
+        "ime" => Some(Box::new(ImeWidget::default())),
         "clock" => Some(Box::new(ClockWidget::default())),
         "sysmon" => Some(Box::new(SystemMonitorWidget::default())),
         "media" => Some(Box::new(MediaWidget::default())),
@@ -46,18 +52,30 @@ mod tests {
             now_unix_secs: 1_700_000_000,
             utc_offset_secs: 8 * 3600,
             local_clock: Some(LocalClock {
-                hour: 16,
-                minute: 45,
+                year: 2026,
+                month: 12,
                 day: 21,
+                hour: 23,
+                minute: 17,
                 weekday: 1,
             }),
+            ime_label: Some("英".into()),
             metrics: SystemMetrics::default(),
             now_playing: None,
         });
         assert!(changed);
         let cm = clock.render_model();
-        assert_eq!(cm.primary_text, "16:45");
-        assert_eq!(cm.secondary_text.as_deref(), Some("Mon 21"));
+        assert_eq!(cm.primary_text, "23:17");
+        assert_eq!(cm.secondary_text.as_deref(), Some("2026/12/21"));
+        assert_eq!(clock.on_click(), WidgetAction::OpenNotificationCenter);
+
+        let mut ime = create_widget("ime").expect("ime exists");
+        assert!(ime.update(&WidgetContext {
+            ime_label: Some("英".into()),
+            ..Default::default()
+        }));
+        assert_eq!(ime.render_model().primary_text, "英");
+        assert_eq!(ime.on_click(), WidgetAction::OpenInputMethodSwitcher);
 
         let mut sysmon = create_widget("sysmon").expect("sysmon exists");
         assert!(sysmon.update(&WidgetContext {
@@ -99,6 +117,9 @@ mod tests {
         let mut tray = create_widget("tray").expect("tray exists");
         assert_eq!(tray.on_click(), WidgetAction::ToggleTrayOverflow);
 
+        let mut pixpin = create_widget("pixpin").expect("pixpin exists");
+        assert_eq!(pixpin.on_click(), WidgetAction::TriggerPixPinScreenshot);
+
         let mut start = create_widget("start").expect("start exists");
         assert_eq!(start.on_click(), WidgetAction::OpenStartMenu);
 
@@ -106,4 +127,3 @@ mod tests {
         assert_eq!(search.on_click(), WidgetAction::OpenWindowsSearch);
     }
 }
-

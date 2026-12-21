@@ -442,13 +442,22 @@ impl MagnificationEngine {
         x: f32,
         max_index_exclusive: usize,
     ) -> Option<usize> {
-        let count = max_index_exclusive.min(frame.items.len());
-        if count == 0 {
+        Self::nearest_slot_in_range(frame, x, 0, max_index_exclusive)
+    }
+
+    pub fn nearest_slot_in_range(
+        frame: &DockLayoutFrame,
+        x: f32,
+        start_index: usize,
+        end_index_exclusive: usize,
+    ) -> Option<usize> {
+        let end = end_index_exclusive.min(frame.items.len());
+        if start_index >= end {
             return None;
         }
-        let mut best_idx = 0;
+        let mut best_idx = start_index;
         let mut best_dist = f32::MAX;
-        for item in frame.items.iter().take(count) {
+        for item in &frame.items[start_index..end] {
             let d = (item.center_x - x).abs();
             if d < best_dist {
                 best_dist = d;

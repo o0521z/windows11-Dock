@@ -23,7 +23,7 @@ use dock_win32::events::WinEventWatcher;
 use dock_win32::icons::{extract_app_icon, extract_window_icon};
 use dock_win32::launcher::QuickSearchPopup;
 use dock_win32::media::MediaSessionMonitor;
-use dock_win32::sysinfo::{local_clock_now, SystemSampler};
+use dock_win32::sysinfo::{current_input_method_label, local_clock_now, SystemSampler};
 use dock_win32::taskbar::{self, TaskbarGuard};
 use dock_win32::thumbnail::DwmThumbnailPreview;
 use dock_win32::tracker::enumerate_user_windows;
@@ -141,6 +141,7 @@ fn main() {
         now_unix_secs: unix_now(),
         utc_offset_secs: 0,
         local_clock: local_clock_now(),
+        ime_label: current_input_method_label(window.raw_hwnd),
         metrics: sys_sampler.sample(),
         now_playing: media_monitor.snapshot(),
     };
@@ -421,7 +422,7 @@ fn run_event_loop(
         use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
         use dock_win32::sysinfo::{
             cursor_pos, is_cursor_at_bottom_edge, lock_workstation, monitor_at_cursor,
-            set_start_with_windows,
+            open_winx_menu, set_start_with_windows,
         };
         use dock_win32::window::WindowUiEvent;
         use std::time::{Duration, Instant};
@@ -434,6 +435,8 @@ fn run_event_loop(
         let mut last_slow_poll = Instant::now();
         let mut last_edge_poll = Instant::now();
         let mut pending_window_resync: Option<Instant> = None;
+        let mut preview_due: Option<Instant> = None;
+        let mut preview_visible = false;
         let mut retry_frame = false;
         let mut needs_redraw = true;
         let mut current_search_results: Vec<SearchResult> = Vec::new();
@@ -491,11 +494,20 @@ fn run_event_loop(
 
                         if let Some(drag) = state.drag {
                             if drag.is_dragging {
-                                if let Some(target_idx) = MagnificationEngine::nearest_slot_index(
-                                    &last_frame,
-                                    x,
-                                    state.pinned_count(),
-                                ) {
+                                let pinned_count = state.pinned_count();
+                                let (range_start, range_end) = if drag.item_index < pinned_count {
+                                    (0, pinned_count)
+                                } else {
+                                    (pinned_count, state.items.len())
+                                };
+                                if let Some(target_idx) =
+                                    MagnificationEngine::nearest_slot_in_range(
+                                        &last_frame,
+                                        x,
+                                        range_start,
+                                        range_end,
+                                    )
+                                {
                                     if state.apply(DockEvent::ReorderPinned {
                                         from: drag.item_index,
                                         to: target_idx,
@@ -515,7 +527,22 @@ fn run_event_loop(
                                 anchor_x: ax,
                                 anchor_y: ay,
                             }) {
-                                sync_dwm_preview(window, state, preview);
+                                // Smooth 180ms hover preview delay (MyDockFinder-style) prevents
+                                // flickering DWM thumbnails while gliding across icons.
+                                if state.hover_preview.is_some() {
+                                    if preview_visible {
+                                        sync_dwm_preview(window, state, preview);
+                                    } else {
+                                        preview_due =
+                                            Some(Instant::now() + Duration::from_millis(180));
+                                    }
+                                } else {
+                                    preview_due = None;
+                                    preview_visible = false;
+                                    if let Some(p) = preview.as_mut() {
+                                        p.hide();
+                                    }
+                                }
                                 needs_redraw = true;
                             }
                             let hovered_widget = MagnificationEngine::hit_test_widget(&last_frame, x, y)
@@ -526,6 +553,8 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::PointerLeft => {
+                        preview_due = None;
+                        preview_visible = false;
                         // Ignore synthetic leave messages while the wake animation changes hit bounds.
                         if state.wake_revealed && state.drag.is_none()
                             && cursor_pos().is_some_and(|pos| in_dock_zone(&last_frame, pos,
@@ -621,8 +650,48 @@ fn run_event_loop(
                             }
                         }
                     }
+                    WindowUiEvent::MiddleClick { x, y } => {
+                        if state.is_hidden() {
+                            continue;
+                        }
+                        // MyDockFinder-style middle click on a Dock icon launches a new app instance.
+                        if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
+                            if let Some(item) = state.items.get(idx) {
+                                if !item.executable.starts_with("pid:") {
+                                    physics.trigger_bounce(idx);
+                                    needs_redraw = true;
+                                    if let Err(err) = launch_or_activate(&item.executable, None) {
+                                        warn!(app = %item.name, %err, "middle-click launch failed");
+                                    }
+                                }
+                            }
+                        }
+                    }
                     WindowUiEvent::MouseWheel { x, y, delta } => {
                         if state.is_hidden() { continue; }
+                        if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
+                            // Scrolling over a multi-window running app icon cycles between its windows.
+                            if let Some(item) = state.items.get(idx) {
+                                if item.windows.len() > 1 {
+                                    let active_pos = item
+                                        .windows
+                                        .iter()
+                                        .position(|w| w.is_foreground)
+                                        .unwrap_or(0);
+                                    let len = item.windows.len();
+                                    let next_pos = if delta > 0 {
+                                        (active_pos + 1) % len
+                                    } else {
+                                        (active_pos + len - 1) % len
+                                    };
+                                    let target_hwnd = item.windows[next_pos].hwnd;
+                                    let _ = launch_or_activate(&item.executable, Some(target_hwnd));
+                                    pending_window_resync =
+                                        Some(Instant::now() + Duration::from_millis(120));
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
@@ -686,6 +755,8 @@ fn run_event_loop(
                         screen_x,
                         screen_y,
                     } => {
+                        preview_due = None;
+                        preview_visible = false;
                         if let Some(p) = preview.as_mut() {
                             p.hide();
                         }
@@ -712,16 +783,28 @@ fn run_event_loop(
                                 wake_pill_hovered: false,
                             },
                         );
+                        // Right-clicking the Windows Start button opens Windows 11's native Win+X
+                        // Quick Link Menu instead of Dock settings.
+                        if !state.is_wake_pill_mode()
+                            && MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                                .is_some_and(|w| w.model.widget_id == "start")
+                        {
+                            open_winx_menu();
+                            continue;
+                        }
                         let hit_item = if state.is_wake_pill_mode() {
                             None
                         } else {
                             MagnificationEngine::hit_test(&last_frame, x, y)
                                 .and_then(|idx| state.items.get(idx).cloned())
                         };
-                        // A transient process identifier cannot be persisted as a launch path.
-                        let item_ctx = hit_item.as_ref()
-                            .filter(|it| !it.executable.starts_with("pid:"))
-                            .map(|it| (it.pinned, it.is_running()));
+                        let item_ctx = hit_item.as_ref().map(|it| {
+                            (
+                                it.pinned,
+                                it.is_running(),
+                                !it.executable.starts_with("pid:"),
+                            )
+                        });
                         let menu_flags = DockMenuFlags {
                             only_show_minimized: state.config.dock.only_show_minimized,
                             hide_on_maximized: state.config.dock.hide_on_maximized,
@@ -748,10 +831,20 @@ fn run_event_loop(
                                     if let Some(item) = hit_item {
                                         if item.pinned {
                                             state.apply(DockEvent::UnpinApp { id: item.id });
-                                        } else {
+                                        } else if !item.executable.starts_with("pid:") {
+                                            let pin_name = if item.name.chars().count() > 24 {
+                                                std::path::Path::new(&item.executable)
+                                                    .file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .unwrap_or(item.name)
+                                            } else {
+                                                item.name
+                                            };
                                             state.apply(DockEvent::PinApp(PinnedAppConfig {
                                                 id: item.id,
-                                                name: item.name,
+                                                name: pin_name,
                                                 executable: item.executable,
                                                 args: Vec::new(),
                                                 custom_icon: None,
@@ -934,6 +1027,18 @@ fn run_event_loop(
             let dt = (now - last_tick).as_secs_f32();
             last_tick = now;
 
+            if state.is_hidden() {
+                preview_due = None;
+                preview_visible = false;
+            } else if preview_due.is_some_and(|due| now >= due) {
+                preview_due = None;
+                if state.hover_preview.is_some() {
+                    sync_dwm_preview(window, state, preview);
+                    preview_visible = true;
+                    needs_redraw = true;
+                }
+            }
+
             if pending_window_resync.is_some_and(|due| now >= due) {
                 pending_window_resync = None;
                 let open_windows = enumerate_user_windows();
@@ -1039,6 +1144,7 @@ fn run_event_loop(
                     now_unix_secs: unix_now(),
                     utc_offset_secs: 0,
                     local_clock: local_clock_now(),
+                    ime_label: current_input_method_label(window.raw_hwnd),
                     metrics: sys_sampler.sample(),
                     now_playing: media_monitor.snapshot(),
                 };
@@ -1086,7 +1192,7 @@ fn run_event_loop(
                     hovered_item: state.hovered_item,
                     hovered_widget: hovered_widget_idx,
                     dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
-                    show_tooltip: state.hover_preview.is_none(),
+                    show_tooltip: !preview_visible,
                     show_wake_pill: state.is_wake_pill_mode(),
                     wake_pill_hovered: state.wake_pill_hovered,
                 };
@@ -1140,8 +1246,8 @@ fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i
     use dock_core::WidgetAction;
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
-        open_notification_center, open_start_menu, open_windows_search, send_media_key,
-        toggle_hidden_tray_overflow, MediaKey,
+        open_input_method_switcher, open_notification_center, open_start_menu, open_windows_search,
+        send_media_key, toggle_hidden_tray_overflow, trigger_pixpin_screenshot, MediaKey,
     };
 
     match action {
@@ -1150,6 +1256,8 @@ fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i
         WidgetAction::ToggleTrayOverflow => {
             toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
         }
+        WidgetAction::TriggerPixPinScreenshot => trigger_pixpin_screenshot(),
+        WidgetAction::OpenInputMethodSwitcher => open_input_method_switcher(),
         WidgetAction::OpenNotificationCenter => open_notification_center(),
         WidgetAction::MediaPlayPause => send_media_key(MediaKey::PlayPause),
         WidgetAction::VolumeMuteToggle => send_media_key(MediaKey::VolumeMute),

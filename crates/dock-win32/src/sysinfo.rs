@@ -79,22 +79,105 @@ impl SystemSampler {
     }
 }
 
-/// Reads the exact local wall-clock time from Windows `GetLocalTime`.
+/// Reads the exact local wall-clock date & time from Windows `GetLocalTime`.
 pub fn local_clock_now() -> Option<LocalClock> {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st = GetLocalTime();
         Some(LocalClock {
+            year: st.wYear,
+            month: st.wMonth as u8,
+            day: st.wDay as u8,
             hour: st.wHour as u8,
             minute: st.wMinute as u8,
-            day: st.wDay as u8,
             weekday: (st.wDayOfWeek % 7) as u8,
         })
     }
 
     #[cfg(not(windows))]
     {
+        None
+    }
+}
+
+/// Reads the foreground window's active keyboard layout & IME conversion mode
+/// (e.g. `"中"` for Chinese IME native mode, `"英"` for English, `"日"`, `"韩"`).
+pub fn current_input_method_label(dock_raw_hwnd: usize) -> Option<String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+        };
+
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_GETCONVERSIONMODE: usize = 0x0001;
+        const IMC_GETOPENSTATUS: usize = 0x0005;
+        const IME_CMODE_NATIVE: usize = 0x0001;
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg.0 as usize == dock_raw_hwnd {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return None;
+        }
+        let hkl = GetKeyboardLayout(tid);
+        let primary_lang = (hkl.0 as usize) & 0x03FF;
+        match primary_lang {
+            0x04 => {
+                // Chinese layout: check whether the IME is currently in Chinese or English mode.
+                let ime_hwnd = ImmGetDefaultIMEWnd(fg);
+                if !ime_hwnd.0.is_null() {
+                    let mut open_status: usize = 0;
+                    let open_ok = SendMessageTimeoutW(
+                        ime_hwnd,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_GETOPENSTATUS),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        40,
+                        Some(&mut open_status),
+                    )
+                    .0 != 0;
+                    let mut conv_mode: usize = 0;
+                    let conv_ok = SendMessageTimeoutW(
+                        ime_hwnd,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_GETCONVERSIONMODE),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        40,
+                        Some(&mut conv_mode),
+                    )
+                    .0 != 0;
+                    if open_ok && open_status == 0 {
+                        return Some("英".to_string());
+                    }
+                    if conv_ok {
+                        return Some(if (conv_mode & IME_CMODE_NATIVE) != 0 {
+                            "中".to_string()
+                        } else {
+                            "英".to_string()
+                        });
+                    }
+                }
+                Some("中".to_string())
+            }
+            0x09 => Some("英".to_string()),
+            0x11 => Some("日".to_string()),
+            0x12 => Some("韩".to_string()),
+            _ => Some("英".to_string()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = dock_raw_hwnd;
         None
     }
 }
@@ -293,7 +376,8 @@ fn send_vk(vk: u16, up: bool, extended: bool) -> bool {
     }
 }
 
-/// Sends a Windows-key shortcut (`Win + key_vk`) with `KEYEVENTF_EXTENDEDKEY` and clean spacing.
+/// Sends a Windows-key shortcut (`Win + key_vk`) with `KEYEVENTF_EXTENDEDKEY` and tight 8ms spacing
+/// for crisp, near-instant shell response.
 #[cfg(windows)]
 fn send_win_chord(key_vk: u16) -> bool {
     use std::time::Duration;
@@ -302,11 +386,11 @@ fn send_win_chord(key_vk: u16) -> bool {
     if !send_vk(VK_LWIN.0, false, true) {
         return false;
     }
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(8));
     let pressed = send_vk(key_vk, false, false);
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(8));
     let released = pressed && send_vk(key_vk, true, false);
-    std::thread::sleep(Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(8));
     send_vk(VK_LWIN.0, true, true) && released
 }
 
@@ -316,6 +400,9 @@ enum TaskbarUiaTarget {
     Start,
     Search,
     HiddenTrayOverflow,
+    PixPin,
+    InputIndicator,
+    NotificationCenter,
 }
 
 #[cfg(any(windows, test))]
@@ -328,12 +415,29 @@ impl TaskbarUiaTarget {
             Self::Search if matches!(id, "SearchButton" | "SearchBox") => 2,
             Self::HiddenTrayOverflow if matches!(id,
                 "OverflowButton" | "SystemTray.ShowHiddenIconsButton" | "1502") => 2,
+            Self::PixPin if matches!(id, "" | "SystemTrayIcon") && label.contains("pixpin") => 2,
+            Self::InputIndicator if matches!(id,
+                "InputIndicator" | "SystemTray.InputIndicator" | "TrayInputIndicator") => 2,
+            Self::NotificationCenter if matches!(id,
+                "ClockButton" | "NotificationCenterButton" | "SystemTray.ClockButton") => 2,
             Self::Start if id.is_empty() && matches!(label.as_str(), "开始" | "開始" | "start") => 1,
             Self::Search if id.is_empty() && matches!(label.as_str(), "搜索" | "搜尋" | "search") => 1,
             Self::HiddenTrayOverflow if matches!(id, "" | "SystemTrayIcon")
                 && matches!(label.as_str(), "显示隐藏的图标" | "显示隐藏图标" | "顯示隱藏的圖示"
                     | "顯示隱藏圖示" | "show hidden icons" | "hidden icons menu"
                     | "隐藏的图标菜单" | "隱藏的圖示功能表") => 1,
+            Self::InputIndicator if matches!(id, "" | "SystemTrayIcon")
+                && (label.contains("输入指示器")
+                    || label.contains("輸入指示器")
+                    || label.contains("input indicator")
+                    || label.contains("语言")
+                    || label.contains("键盘布局")) => 1,
+            Self::NotificationCenter if matches!(id, "" | "SystemTrayIcon")
+                && (label.contains("通知中心")
+                    || label.contains("系统时钟")
+                    || label.contains("系統時鐘")
+                    || label.contains("notification center")
+                    || label.contains("system clock")) => 1,
             _ => 0,
         }
     }
@@ -346,6 +450,13 @@ fn shell_targets_reject_unrelated_tray_apps() {
     assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "Search"), 0);
     assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "显示隐藏的图标"), 1);
     assert_eq!(HiddenTrayOverflow.rank("OverflowButton", ""), 2);
+    assert_eq!(PixPin.rank("SystemTrayIcon", "PixPin"), 2);
+    assert_eq!(PixPin.rank("SystemTrayIcon", "PixPin 截图"), 2);
+    assert_eq!(PixPin.rank("SystemTrayIcon", "Hidden VPN"), 0);
+    assert_eq!(InputIndicator.rank("SystemTrayIcon", "托盘输入指示器"), 1);
+    assert_eq!(InputIndicator.rank("SystemTrayIcon", "Hidden VPN"), 0);
+    assert_eq!(NotificationCenter.rank("SystemTrayIcon", "系统时钟, 23:17"), 1);
+    assert_eq!(NotificationCenter.rank("ClockButton", ""), 2);
     assert_eq!(Search.rank("", "搜索"), 1);
     assert_eq!(Search.rank("StartButton", "Search"), 0);
     assert_eq!(Start.rank("StartButton", ""), 2);
@@ -621,7 +732,8 @@ impl Drop for InvisibleTrayWake {
     }
 }
 
-/// Triggers Windows 11 Start Menu via UI Automation with extended `VK_LWIN` fallback (zero taskbar flash).
+/// Triggers Windows 11 Start Menu instantaneously via extended `VK_LWIN` (~8ms, zero taskbar wake),
+/// falling back to zero-flash UI Automation only if foreground focus did not change (e.g. Admin UIPI).
 pub fn open_start_menu() {
     #[cfg(windows)]
     {
@@ -631,7 +743,23 @@ pub fn open_start_menu() {
                 use std::time::Duration;
                 use windows::core::{w, PCWSTR};
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
-                use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+                use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+
+                let prev_fg = GetForegroundWindow();
+                let fast_ok = if send_vk(VK_LWIN.0, false, true) {
+                    std::thread::sleep(Duration::from_millis(8));
+                    send_vk(VK_LWIN.0, true, true)
+                } else {
+                    false
+                };
+                if fast_ok {
+                    std::thread::sleep(Duration::from_millis(65));
+                    if GetForegroundWindow() != prev_fg {
+                        return;
+                    }
+                }
+
+                // Fallback for elevated/Admin foreground windows where UIPI blocks SendInput.
 
                 let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else {
                     return;
@@ -639,21 +767,62 @@ pub fn open_start_menu() {
                 let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
                 let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
                 if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
-                let invoked = primary_tray
-                    .map(|h| invoke_shell_tray_button(h, TaskbarUiaTarget::Start))
-                    .unwrap_or(false);
-                if !invoked && send_vk(VK_LWIN.0, false, true) {
-                    std::thread::sleep(Duration::from_millis(25));
-                    send_vk(VK_LWIN.0, true, true);
+                if let Some(tray_hwnd) = primary_tray {
+                    let _ = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::Start);
                 }
-                std::thread::sleep(Duration::from_millis(140));
+                std::thread::sleep(Duration::from_millis(50));
             });
     }
 }
 
-/// Helper that invisibly wakes `Shell_TrayWnd` (at alpha=0, zero flash) while firing a Windows Shell action.
+/// Fast-path Windows shell chord (`Win + key_vk`) with ~24ms response and zero taskbar wake;
+/// only falls back to zero-flash `InvisibleTrayWake` + UIA when UIPI blocks `SendInput`.
+#[cfg(windows)]
+fn send_shell_chord_fast_or_uia(key_vk: u16, uia_target: Option<TaskbarUiaTarget>) {
+    use std::time::Duration;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetForegroundWindow, SetForegroundWindow,
+    };
+
+    unsafe {
+        let prev_fg = GetForegroundWindow();
+        if send_win_chord(key_vk) {
+            std::thread::sleep(Duration::from_millis(80));
+            if GetForegroundWindow() != prev_fg {
+                return;
+            }
+        }
+
+        let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() else {
+            return;
+        };
+        let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+        let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
+        if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let mut invoked = false;
+        if let Some(tray_hwnd) = primary_tray {
+            if let Some(target) = uia_target {
+                invoked = invoke_shell_tray_button(tray_hwnd, target);
+            }
+            if !invoked {
+                let _ = SetForegroundWindow(tray_hwnd);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if !invoked {
+            let _ = send_win_chord(key_vk);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+/// Helper that invisibly wakes `Shell_TrayWnd` (at alpha=0, zero flash) and invokes a UIA target
+/// first (ideal for flyouts like `InputIndicator`), falling back to `Win + key_vk`.
 #[cfg(windows)]
 fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option<TaskbarUiaTarget>) {
     use std::time::Duration;
@@ -665,7 +834,7 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option
         let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
         let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
         if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(15));
         }
         let mut invoked = false;
         if let Some(tray_hwnd) = primary_tray {
@@ -674,7 +843,7 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option
             }
             if !invoked {
                 let _ = SetForegroundWindow(tray_hwnd);
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
             }
         }
         if !invoked {
@@ -684,25 +853,134 @@ fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option
     }
 }
 
-/// Opens Windows 11 Search via UI Automation (`SearchButton`) with timed `Win + S` fallback.
+/// Opens Windows 11 Search instantaneously via `Win + S` with zero-flash UIA fallback.
 pub fn open_windows_search() {
     #[cfg(windows)]
     {
         let _ = std::thread::Builder::new()
             .name("dock-shell-search".into())
-            .spawn(|| {
-                send_shell_chord_with_tray_wake(b'S' as u16, 200, Some(TaskbarUiaTarget::Search))
+            .spawn(|| send_shell_chord_fast_or_uia(b'S' as u16, Some(TaskbarUiaTarget::Search)));
+    }
+}
+
+/// Triggers PixPin quick screenshot:
+/// 1. Primary: invokes PixPin's own pinned tray icon via zero-flash UI Automation (`Shell_TrayWnd`).
+/// 2. Secondary: invokes `PixPin.exe 截图` from standard Windows installation locations (or PATH).
+/// 3. Tertiary: sends PixPin's default screenshot chord (`Ctrl + 1`).
+pub fn trigger_pixpin_screenshot() {
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("dock-pixpin-shot".into())
+            .spawn(|| unsafe {
+                use std::path::PathBuf;
+                use std::process::Command;
+                use std::time::Duration;
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+                use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+                // 1. Try invoking PixPin's native tray button directly via zero-flash UIA.
+                let mut triggered = false;
+                if let Ok(_lease) = crate::taskbar::SHELL_WAKE.try_lock() {
+                    let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+                    let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
+                    if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if let Some(tray_hwnd) = primary_tray {
+                        triggered = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::PixPin);
+                    }
+                    if triggered {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+                if triggered {
+                    return;
+                }
+
+                // 2. Try PixPin's official CLI screenshot trigger (`PixPin.exe 截图`).
+                let mut candidates: Vec<PathBuf> = Vec::new();
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(PathBuf::from(&local).join("PixPin").join("PixPin.exe"));
+                    candidates.push(
+                        PathBuf::from(&local)
+                            .join("Programs")
+                            .join("PixPin")
+                            .join("PixPin.exe"),
+                    );
+                }
+                if let Ok(pf) = std::env::var("ProgramFiles") {
+                    candidates.push(PathBuf::from(pf).join("PixPin").join("PixPin.exe"));
+                }
+                if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+                    candidates.push(PathBuf::from(pf86).join("PixPin").join("PixPin.exe"));
+                }
+                candidates.push(PathBuf::from(r"D:\PixPin\PixPin.exe"));
+
+                for exe in candidates {
+                    if exe.exists() && Command::new(&exe).arg("截图").spawn().is_ok() {
+                        return;
+                    }
+                }
+                if Command::new("PixPin.exe").arg("截图").spawn().is_ok() {
+                    return;
+                }
+
+                // 3. Fallback: PixPin default Windows screenshot shortcut (`Ctrl + 1`).
+                if send_vk(VK_CONTROL.0, false, false) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = send_vk(b'1' as u16, false, false);
+                    std::thread::sleep(Duration::from_millis(25));
+                    let _ = send_vk(b'1' as u16, true, false);
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = send_vk(VK_CONTROL.0, true, false);
+                }
             });
     }
 }
 
-/// Opens Windows 11 Calendar & Notification Center (`Win + N`) without blocking the UI thread.
+/// Opens Windows 11 Quick Link Menu (`Win + X`, the authentic Start button right-click menu)
+/// instantaneously with zero taskbar flash.
+pub fn open_winx_menu() {
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("dock-shell-winx".into())
+            .spawn(|| send_shell_chord_fast_or_uia(b'X' as u16, None));
+    }
+}
+
+/// Opens Windows 11 native Input Method / Language Switcher flyout via UI Automation
+/// (`InputIndicator`) with `Win + Space` fallback (zero taskbar flash).
+pub fn open_input_method_switcher() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        let _ = std::thread::Builder::new()
+            .name("dock-shell-ime".into())
+            .spawn(|| {
+                send_shell_chord_with_tray_wake(
+                    VK_SPACE.0,
+                    80,
+                    Some(TaskbarUiaTarget::InputIndicator),
+                )
+            });
+    }
+}
+
+/// Opens Windows 11 Calendar & Notification Center instantaneously via `Win + N` with UIA fallback.
 pub fn open_notification_center() {
     #[cfg(windows)]
     {
         let _ = std::thread::Builder::new()
             .name("dock-shell-notify".into())
-            .spawn(|| send_shell_chord_with_tray_wake(b'N' as u16, 200, None));
+            .spawn(|| {
+                send_shell_chord_fast_or_uia(
+                    b'N' as u16,
+                    Some(TaskbarUiaTarget::NotificationCenter),
+                )
+            });
     }
 }
 
@@ -760,10 +1038,39 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 };
 
                 // 1. If the overflow popup already exists and is visible, close it cleanly.
+                //    If it exists while hidden, pre-position it above our Dock so it never
+                //    flashes in the bottom-right corner on show!
                 if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
                     if IsWindowVisible(overflow).as_bool() {
                         let _ = ShowWindow(overflow, SW_HIDE);
                         return;
+                    }
+                    let mut rc = RECT::default();
+                    if GetWindowRect(overflow, &mut rc).is_ok() {
+                        let w = rc.right.saturating_sub(rc.left).max(120);
+                        let h = rc.bottom.saturating_sub(rc.top).max(80);
+                        let mut left = anchor_screen_x.saturating_sub(w / 2);
+                        let mut top = anchor_screen_y.saturating_sub(h).saturating_sub(38);
+                        for m in enumerate_monitors() {
+                            let right = m.left.saturating_add(m.width);
+                            let bottom = m.top.saturating_add(m.height);
+                            if (m.left..right).contains(&anchor_screen_x)
+                                && (m.top..bottom).contains(&anchor_screen_y)
+                            {
+                                left = left.clamp(m.left, right.saturating_sub(w).max(m.left));
+                                top = top.clamp(m.top, bottom.saturating_sub(h).max(m.top));
+                                break;
+                            }
+                        }
+                        let _ = SetWindowPos(
+                            overflow,
+                            Some(HWND_TOPMOST),
+                            left,
+                            top,
+                            0,
+                            0,
+                            SWP_NOSIZE,
+                        );
                     }
                 }
 
@@ -772,7 +1079,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 let wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
                 let was_hidden = wake.as_ref().is_some_and(|w| w.was_hidden());
                 if was_hidden {
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
 
                 // 3. Primary strategy: invoke the hidden-icons chevron directly via UI Automation.
@@ -784,25 +1091,26 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 if !invoked {
                     if let Some(tray_hwnd) = primary_tray {
                         let _ = SetForegroundWindow(tray_hwnd);
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(15));
                     }
                     let sent = send_win_chord(b'B' as u16);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(50));
                     // Never send a stray Space to an app if Explorer did not take focus.
                     if sent
                         && primary_tray == Some(GetForegroundWindow())
                         && send_vk(VK_SPACE.0, false, false)
                     {
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(10));
                         invoked = send_vk(VK_SPACE.0, true, false);
                     }
                 }
 
-                // 5. Wait for Windows 11's XAML overflow island to materialize, then anchor it above our Dock.
+                // 5. High-frequency 5ms poll so TopLevelWindowForOverflowXamlIsland is moved above
+                //    our Dock BEFORE the next 60Hz DWM frame can paint it in the bottom-right corner!
                 let mut opened = false;
                 if invoked {
-                    for _ in 0..14 {
-                        std::thread::sleep(Duration::from_millis(30));
+                    for _ in 0..60 {
+                        std::thread::sleep(Duration::from_millis(5));
                         if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
                             if IsWindowVisible(overflow).as_bool() {
                                 position_overflow(overflow);
@@ -818,7 +1126,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 if !opened {
                     if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
                         let _ = ShowWindowAsync(overflow, SW_SHOW);
-                        std::thread::sleep(Duration::from_millis(45));
+                        std::thread::sleep(Duration::from_millis(25));
                         opened = IsWindowVisible(overflow).as_bool();
                         if opened {
                             position_overflow(overflow);
@@ -828,7 +1136,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
 
                 // 7. Re-hide native Shell_TrayWnd (still at alpha=0) while preserving the open overflow flyout.
                 if was_hidden {
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(25));
                 }
                 drop(wake);
                 if was_hidden && opened {

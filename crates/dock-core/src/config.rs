@@ -194,7 +194,7 @@ pub struct DockConfig {
 }
 
 impl DockConfig {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+    pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 }
 
 impl Default for DockConfig {
@@ -207,7 +207,7 @@ impl Default for DockConfig {
             pinned_apps: Vec::new(),
             widgets: WidgetsConfig {
                 left: vec!["start".into(), "search".into()],
-                right: vec!["tray".into()],
+                right: vec!["tray".into(), "pixpin".into(), "ime".into(), "clock".into()],
             },
         }
     }
@@ -241,6 +241,10 @@ impl DockConfig {
             }
             if prev_version < 4 {
                 cfg.dock.only_show_minimized = false;
+            }
+            if prev_version < 5 && cfg.widgets.right == ["tray"] {
+                cfg.widgets.right =
+                    vec!["tray".into(), "pixpin".into(), "ime".into(), "clock".into()];
             }
             let _ = cfg.save_to_path(path);
         }
@@ -278,7 +282,7 @@ mod tests {
         assert!(!parsed.dock.reserve_work_area);
         assert!(parsed.pinned_apps.is_empty());
         assert_eq!(parsed.widgets.left, vec!["start", "search"]);
-        assert_eq!(parsed.widgets.right, vec!["tray"]);
+        assert_eq!(parsed.widgets.right, vec!["tray", "pixpin", "ime", "clock"]);
     }
 
     #[test]
@@ -298,10 +302,10 @@ mod tests {
         let mut cfg = DockConfig::load_from_path(&path).unwrap();
         assert!(!cfg.dock.reserve_work_area);
         assert_eq!(cfg.widgets.left, ["start", "search"]);
-        assert_eq!(cfg.widgets.right, ["tray"]);
+        assert_eq!(cfg.widgets.right, ["tray", "pixpin", "ime", "clock"]);
         assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
         assert!(!cfg.dock.only_show_minimized);
-        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 4"));
+        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 5"));
         cfg.dock.reserve_work_area = true;
         cfg.save_to_path(&path).unwrap();
         assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);

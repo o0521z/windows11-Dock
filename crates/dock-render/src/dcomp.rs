@@ -529,7 +529,35 @@ impl DockRenderer for DCompRenderer {
                 }
             }
 
-            // 2. Draw app icons with high-DPI GPU bitmap texture + running indicator dot.
+            // 2. Draw app icons with subtle ground shadow, pinned/running divider,
+            //    active foreground pill indicator, and macOS-style unread badge.
+            let shadow_brush = ctx
+                .CreateSolidColorBrush(&rgba([0.0, 0.0, 0.0, 0.28]), None)
+                .map_err(|e| RenderError::Present(format!("shadow brush: {e}")))?;
+            let badge_bg_brush = ctx
+                .CreateSolidColorBrush(&rgba([1.0, 0.23, 0.19, 0.96]), None)
+                .map_err(|e| RenderError::Present(format!("badge bg brush: {e}")))?;
+            let badge_text_brush = ctx
+                .CreateSolidColorBrush(&rgba([1.0, 1.0, 1.0, 0.98]), None)
+                .map_err(|e| RenderError::Present(format!("badge text brush: {e}")))?;
+
+            // Draw subtle separator between pinned shortcuts and dynamic running apps (macOS / MyDockFinder style).
+            let pinned_count = items.iter().take_while(|i| i.pinned).count();
+            if pinned_count > 0 && pinned_count < layout.items.len() {
+                if let (Some(prev), Some(next)) =
+                    (layout.items.get(pinned_count - 1), layout.items.get(pinned_count))
+                {
+                    let sep_x = (prev.center_x + prev.size * 0.5 + next.center_x - next.size * 0.5) * 0.5;
+                    let sep_rect = D2D_RECT_F {
+                        left: sep_x - 0.5,
+                        top: layout.dock_top + 14.0,
+                        right: sep_x + 0.5,
+                        bottom: layout.dock_top + layout.dock_height - 14.0,
+                    };
+                    ctx.FillRectangle(&sep_rect, &divider_brush);
+                }
+            }
+
             for slot in &layout.items {
                 let half = slot.size * 0.5;
                 let lift = if extras.dragged_item == Some(slot.index) {
@@ -543,6 +571,14 @@ impl DockRenderer for DCompRenderer {
                     right: slot.center_x + half,
                     bottom: slot.bottom_y - lift,
                 };
+
+                // Soft elliptical drop shadow beneath each icon for floating glass depth.
+                let shadow = D2D1_ELLIPSE {
+                    point: windows_numerics::Vector2::new(slot.center_x, dest.bottom - 1.0),
+                    radiusX: half * 0.68,
+                    radiusY: 3.2,
+                };
+                ctx.FillEllipse(&shadow, &shadow_brush);
 
                 let drawn_bitmap = items
                     .get(slot.index)
@@ -586,21 +622,74 @@ impl DockRenderer for DCompRenderer {
                     }
                 }
 
-                if appearance.show_running_indicator
-                    && items
-                        .get(slot.index)
-                        .map(|i| i.is_running())
-                        .unwrap_or(false)
-                {
-                    let dot = D2D1_ELLIPSE {
-                        point: windows_numerics::Vector2::new(
-                            slot.center_x,
-                            layout.dock_top + layout.dock_height - 3.5,
-                        ),
-                        radiusX: 2.2,
-                        radiusY: 2.2,
-                    };
-                    ctx.FillEllipse(&dot, &dot_brush);
+                // Unread message badge pill (top-right corner, macOS red).
+                if let Some(count) = items.get(slot.index).and_then(|i| i.unread_badge) {
+                    if count > 0 {
+                        let badge_label = if count > 99 {
+                            "99+".to_string()
+                        } else {
+                            count.to_string()
+                        };
+                        let badge_h = 15.0;
+                        let badge_w = if badge_label.len() == 1 {
+                            15.0
+                        } else if badge_label.len() == 2 {
+                            20.0
+                        } else {
+                            25.0
+                        };
+                        let badge_rect = D2D_RECT_F {
+                            left: dest.right - badge_w * 0.72,
+                            top: (dest.top - 3.0).max(2.0),
+                            right: dest.right + badge_w * 0.28,
+                            bottom: (dest.top - 3.0).max(2.0) + badge_h,
+                        };
+                        let badge_pill = D2D1_ROUNDED_RECT {
+                            rect: badge_rect,
+                            radiusX: badge_h * 0.5,
+                            radiusY: badge_h * 0.5,
+                        };
+                        ctx.FillRoundedRectangle(&badge_pill, &badge_bg_brush);
+                        let utf16: Vec<u16> = badge_label.encode_utf16().collect();
+                        ctx.DrawText(
+                            &utf16,
+                            &self.widget_secondary_fmt,
+                            &badge_rect,
+                            &badge_text_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+
+                if appearance.show_running_indicator {
+                    if let Some(item) = items.get(slot.index) {
+                        if item.is_active() {
+                            // Active foreground app gets a crisp illuminated pill indicator (Windows 11 / MyDockFinder).
+                            let ind_y = layout.dock_top + layout.dock_height - 3.5;
+                            let active_pill = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: slot.center_x - 6.0,
+                                    top: ind_y - 1.6,
+                                    right: slot.center_x + 6.0,
+                                    bottom: ind_y + 1.6,
+                                },
+                                radiusX: 1.6,
+                                radiusY: 1.6,
+                            };
+                            ctx.FillRoundedRectangle(&active_pill, &dot_brush);
+                        } else if item.is_running() {
+                            let dot = D2D1_ELLIPSE {
+                                point: windows_numerics::Vector2::new(
+                                    slot.center_x,
+                                    layout.dock_top + layout.dock_height - 3.5,
+                                ),
+                                radiusX: 2.2,
+                                radiusY: 2.2,
+                            };
+                            ctx.FillEllipse(&dot, &dot_brush);
+                        }
+                    }
                 }
             }
 
@@ -710,6 +799,54 @@ impl DockRenderer for DCompRenderer {
                     continue;
                 }
 
+                if w.model.widget_id == "pixpin" {
+                    // Draw crisp PixPin viewfinder bracket + "P" icon matching Windows 11 tray style.
+                    let cx = w.left + w.width * 0.5;
+                    let cy = w.top + w.height * 0.5;
+                    let half = 8.5;
+                    let arm = 4.2;
+                    let stroke = 1.5;
+                    let corners = [
+                        // Top-left
+                        ((cx - half, cy - half), (cx - half + arm, cy - half)),
+                        ((cx - half, cy - half), (cx - half, cy - half + arm)),
+                        // Top-right
+                        ((cx + half, cy - half), (cx + half - arm, cy - half)),
+                        ((cx + half, cy - half), (cx + half, cy - half + arm)),
+                        // Bottom-left
+                        ((cx - half, cy + half), (cx - half + arm, cy + half)),
+                        ((cx - half, cy + half), (cx - half, cy + half - arm)),
+                        // Bottom-right
+                        ((cx + half, cy + half), (cx + half - arm, cy + half)),
+                        ((cx + half, cy + half), (cx + half, cy + half - arm)),
+                    ];
+                    for ((x1, y1), (x2, y2)) in corners {
+                        ctx.DrawLine(
+                            windows_numerics::Vector2::new(x1, y1),
+                            windows_numerics::Vector2::new(x2, y2),
+                            &text_brush,
+                            stroke,
+                            None,
+                        );
+                    }
+                    let p_rect = D2D_RECT_F {
+                        left: cx - half,
+                        top: cy - half - 0.5,
+                        right: cx + half,
+                        bottom: cy + half,
+                    };
+                    let utf16: Vec<u16> = "P".encode_utf16().collect();
+                    ctx.DrawText(
+                        &utf16,
+                        &self.widget_primary_fmt,
+                        &p_rect,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    continue;
+                }
+
                 if let Some(sub) = &w.model.secondary_text {
                     let top_rect = D2D_RECT_F {
                         left: w.left,
@@ -777,6 +914,8 @@ impl DockRenderer for DCompRenderer {
                             "media" => "播放 / 暂停",
                             "volume" => "滚轮调音量 · 点击静音",
                             "tray" => "隐藏的图标",
+                            "pixpin" => "PixPin 截图",
+                            "ime" => "输入法（点击切换）",
                             "clock" => "日历与通知",
                             other => other,
                         };
