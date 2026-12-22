@@ -22,12 +22,14 @@ use dock_win32::backdrop::DockBackdropWindow;
 use dock_win32::clock_popup::ClockCalendarPopup;
 use dock_win32::events::WinEventWatcher;
 use dock_win32::icons::{extract_app_icon, extract_window_icon};
+use dock_win32::ime_popup::ImeSwitcherPopup;
 use dock_win32::launcher::QuickSearchPopup;
 use dock_win32::media::MediaSessionMonitor;
 use dock_win32::sysinfo::{local_clock_now, SystemSampler};
 use dock_win32::systray::SystemTrayHost;
 use dock_win32::taskbar::{self, TaskbarGuard};
 use dock_win32::thumbnail::DwmThumbnailPreview;
+use dock_win32::tooltip_popup::DockTooltipPopup;
 use dock_win32::tracker::enumerate_user_windows;
 use dock_win32::tray_popup::TrayDrawerPopup;
 use dock_win32::window::{create_dock_window, DockWindowHandle, HitBounds};
@@ -35,9 +37,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use tracing::{info, warn};
 
-const DOCK_SURFACE_HEIGHT: i32 = 110;
-const WAKE_SURFACE_WIDTH: i32 = 196;
-const WAKE_SURFACE_HEIGHT: i32 = 56;
+const DOCK_SURFACE_HEIGHT: i32 = 66;
+const WAKE_SURFACE_WIDTH: i32 = 168;
+const WAKE_SURFACE_HEIGHT: i32 = 24;
 const ICON_EXTRACT_SIZE: i32 = 256;
 
 #[cfg(any(windows, test))]
@@ -134,6 +136,12 @@ fn main() {
             None
         }
     };
+    let mut ime_popup = ImeSwitcherPopup::new()
+        .map_err(|err| warn!(%err,"failed to create built-in IME switcher popup"))
+        .ok();
+    let mut tooltip_popup = DockTooltipPopup::new()
+        .map_err(|err| warn!(%err,"failed to create floating tooltip popup"))
+        .ok();
     let mut preview = match DwmThumbnailPreview::new() {
         Ok(p) => Some(p),
         Err(err) => {
@@ -182,8 +190,10 @@ fn main() {
 
     // Initial sync, telemetry sample, icon warm-up, and first frame.
     state.apply(DockEvent::WindowsSynced(enumerate_user_windows()));
-    let initial_maximized =
-        dock_win32::fullscreen::is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
+    let initial_maximized = dock_win32::fullscreen::is_foreground_maximized(
+        window.raw_hwnd,
+        window.current_monitor_rect(),
+    );
     state.apply(DockEvent::MaximizedChanged(initial_maximized));
     physics.set_hidden_progress(state.is_hidden());
     warm_icons(&state, &mut icons);
@@ -201,12 +211,15 @@ fn main() {
 
     let left_models = collect_widget_models(&left_widgets);
     let right_models = collect_widget_models(&right_widgets);
-    let (init_w, init_h) = desired_dock_surface_size(&state, &left_models, &right_models);
-    if window.sync_compact_bounds(init_w, init_h) {
+    let (init_w, init_h, init_bottom) =
+        desired_dock_surface_size(&state, &left_models, &right_models, false);
+    if window.sync_compact_bounds(init_w, init_h, init_bottom) {
         if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
             warn!(%err, "failed to resize swapchain for initial compact dock bounds");
         }
     }
+    let mut surface_dock_cfg = state.config.dock.clone();
+    surface_dock_cfg.bottom_margin = 2.;
     let initial_frame = physics.step_three_zone(
         &left_models,
         state.items.len(),
@@ -215,7 +228,7 @@ fn main() {
         window.width as f32,
         window.height as f32,
         0.016,
-        &state.config.dock,
+        &surface_dock_cfg,
         &state.config.magnification,
     );
     update_hit_bounds(
@@ -225,7 +238,13 @@ fn main() {
         state.config.dock.icon_size * state.config.magnification.max_scale,
     );
     sync_backdrop(&window, &state, &initial_frame, &mut backdrop);
-    sync_appbar(taskbar_guard.is_some(), &window, &state, &initial_frame, &mut appbar);
+    sync_appbar(
+        taskbar_guard.is_some(),
+        &window,
+        &state,
+        &initial_frame,
+        &mut appbar,
+    );
     if let Err(err) = renderer.render_frame(
         &initial_frame,
         &state.items,
@@ -235,6 +254,7 @@ fn main() {
         FrameExtras {
             show_wake_pill: state.is_wake_pill_mode(),
             wake_pill_hovered: state.wake_pill_hovered,
+            show_tooltip: false,
             ..Default::default()
         },
     ) {
@@ -256,6 +276,8 @@ fn main() {
         &tray_host,
         &mut tray_drawer,
         &mut clock_popup,
+        &mut ime_popup,
+        &mut tooltip_popup,
         &mut preview,
         &mut launcher,
         &mut appbar,
@@ -273,6 +295,8 @@ fn main() {
         initial_frame,
         &config_path,
     );
+    drop(tooltip_popup);
+    drop(ime_popup);
     drop(clock_popup);
     drop(tray_drawer);
     drop(tray_host);
@@ -285,9 +309,10 @@ fn desired_dock_surface_size(
     state: &DockState,
     left_models: &[WidgetRenderModel],
     right_models: &[WidgetRenderModel],
-) -> (i32, i32) {
+    expand_for_mag: bool,
+) -> (i32, i32, i32) {
     if state.is_wake_pill_mode() {
-        return (WAKE_SURFACE_WIDTH, WAKE_SURFACE_HEIGHT);
+        return (WAKE_SURFACE_WIDTH, WAKE_SURFACE_HEIGHT, 0);
     }
     let dock_cfg = &state.config.dock;
     let spacing = dock_cfg.icon_spacing;
@@ -319,47 +344,95 @@ fn desired_dock_surface_size(
         0.0
     };
     // Keep horizontal window bounds tightly hugging the floating dock capsule + magnification slack.
-    let mag_slack = if item_count > 0 && state.config.magnification.enabled {
+    let mag_slack = if expand_for_mag && item_count > 0 && state.config.magnification.enabled {
         // Bound the sum of Gaussian scale increments independently of pointer position.
         let stride = (dock_cfg.icon_size + spacing).max(1.0);
         let affected = (1.0 + 2.507 * state.config.magnification.sigma.max(1.0) / stride)
             .min(item_count as f32);
-        16.0 + (state.config.magnification.max_scale - 1.0).max(0.0)
-            * dock_cfg.icon_size * affected * 1.05
+        6.0 + (state.config.magnification.max_scale - 1.0).max(0.0)
+            * dock_cfg.icon_size
+            * affected
+            * 1.05
     } else {
-        28.0
+        4.0
     };
-    let w = (left_w + left_div + icons_w + right_div + right_w + dock_cfg.padding_x * 2.0 + mag_slack)
-        .ceil() as i32;
-    let scale = if state.config.magnification.enabled {
-        state.config.magnification.max_scale.max(1.0)
-    } else { 1.0 };
-    let headroom = dock_cfg.icon_size * scale + dock_cfg.padding_y + dock_cfg.bottom_margin + 24.0;
-    (w.max(220), DOCK_SURFACE_HEIGHT.max(headroom.ceil() as i32))
+    let w =
+        (left_w + left_div + icons_w + right_div + right_w + dock_cfg.padding_x * 2.0 + mag_slack)
+            .ceil() as i32;
+    let base_h = (dock_cfg.icon_size + dock_cfg.padding_y * 2. + 4.).ceil() as i32;
+    let h = if expand_for_mag && item_count > 0 && state.config.magnification.enabled {
+        base_h.max(
+            (dock_cfg.icon_size * state.config.magnification.max_scale.max(1.)
+                + dock_cfg.padding_y
+                + 8.)
+                .ceil() as i32,
+        )
+    } else {
+        base_h
+    };
+    (
+        w.max(180),
+        h.max(DOCK_SURFACE_HEIGHT),
+        dock_cfg.bottom_margin.max(0.).round() as i32,
+    )
 }
-
 #[test]
-fn compact_surface_remains_stable_on_hover_and_fits_wake_hit() {
+fn compact_surface_hugs_capsule_at_rest_and_fits_wake_hit() {
     let mut state = DockState::new(DockConfig::default());
-    for i in 0..8 { state.apply(DockEvent::PinDroppedFile { path: format!("app{i}.exe") }); }
-    let (w,h) = desired_dock_surface_size(&state,&[],&[]);
-    assert_eq!(h,110);
+    for i in 0..8 {
+        state.apply(DockEvent::PinDroppedFile {
+            path: format!("app{i}.exe"),
+        });
+    }
+    let (w_rest, h_rest, off_rest) = desired_dock_surface_size(&state, &[], &[], false);
+    let (w_mag, h_mag, _) = desired_dock_surface_size(&state, &[], &[], true);
+    assert_eq!(h_rest, 66);
+    assert_eq!(off_rest, 8);
+    assert!(w_mag >= w_rest);
+    assert!(h_mag >= h_rest);
     let mut engine = MagnificationEngine::new(8);
-    state.pointer_pos=Some((w as f32/2.,80.));
-    assert_eq!(desired_dock_surface_size(&state,&[],&[]),(w,h));
+    let mut surface_cfg = state.config.dock.clone();
+    surface_cfg.bottom_margin = 2.;
     for _ in 0..90 {
-        let frame=engine.step(8,Some(w as f32/2.),w as f32,h as f32,0.016,&state.config.dock,&state.config.magnification);
-        assert!(frame.dock_left>=0.);
+        let frame = engine.step(
+            8,
+            Some(w_mag as f32 / 2.),
+            w_mag as f32,
+            h_mag as f32,
+            0.016,
+            &surface_cfg,
+            &state.config.magnification,
+        );
+        assert!(frame.dock_left >= 0.);
     }
     state.apply(DockEvent::MaximizedChanged(true));
-    assert_eq!(desired_dock_surface_size(&state,&[],&[]),(196,56));
-    let frame=engine.step(8,None,196.,56.,0.016,&state.config.dock,&state.config.magnification);
-    let hit=frame.wake_hit;
-    let bounds=HitBounds{left:hit.left,top:hit.top,right:hit.left+hit.width,bottom:hit.top+hit.height};
-    for (x,y) in [(98.,55.),(5.,54.),(98.,30.)] {
-        assert_eq!(bounds.contains(x,y),MagnificationEngine::hit_test_wake_pill(&frame,x,y));
+    assert_eq!(
+        desired_dock_surface_size(&state, &[], &[], false),
+        (168, 24, 0)
+    );
+    let frame = engine.step(
+        8,
+        None,
+        168.,
+        24.,
+        0.016,
+        &surface_cfg,
+        &state.config.magnification,
+    );
+    let hit = frame.wake_hit;
+    let bounds = HitBounds {
+        left: hit.left,
+        top: hit.top,
+        right: hit.left + hit.width,
+        bottom: hit.top + hit.height,
+    };
+    for (x, y) in [(84., 23.), (5., 22.), (84., 12.)] {
+        assert_eq!(
+            bounds.contains(x, y),
+            MagnificationEngine::hit_test_wake_pill(&frame, x, y)
+        );
     }
-    assert!(in_dock_zone(&frame,(-960,-1),(-1058,-56),56.,8.));
+    assert!(in_dock_zone(&frame, (-960, -1), (-1044, -24), 24., 0.));
 }
 
 fn effective_appearance(
@@ -410,8 +483,10 @@ fn sync_appbar(
     let Some(ab) = appbar.as_mut() else {
         return;
     };
-    let should_reserve =
-        replacing_taskbar && state.config.dock.reserve_work_area && !state.config.dock.auto_hide && !state.is_hidden();
+    let should_reserve = replacing_taskbar
+        && state.config.dock.reserve_work_area
+        && !state.config.dock.auto_hide
+        && !state.is_hidden();
     if should_reserve {
         let reserve_h = (frame.dock_height + state.config.dock.bottom_margin).round() as i32;
         ab.reserve_bottom(window.current_monitor_rect(), reserve_h);
@@ -435,11 +510,12 @@ fn warm_icons(state: &DockState, icons: &mut IconCache) {
         if !icons.contains_key(&item.executable) {
             let bmp = (!item.executable.starts_with("pid:"))
                 .then(|| extract_app_icon(&item.executable, ICON_EXTRACT_SIZE))
-                .flatten().or_else(|| {
-                item.windows
-                    .first()
-                    .and_then(|w| extract_window_icon(w.hwnd, ICON_EXTRACT_SIZE))
-            });
+                .flatten()
+                .or_else(|| {
+                    item.windows
+                        .first()
+                        .and_then(|w| extract_window_icon(w.hwnd, ICON_EXTRACT_SIZE))
+                });
             icons.insert(item.executable.clone(), bmp);
         } else if let Some(win) = item.windows.first() {
             // Retry via HICON once a previously unextracted pinned app starts running.
@@ -482,8 +558,8 @@ fn update_hit_bounds(
     }
 
     let surface_h = window.height as f32;
-    let resting_top = (surface_h - frame.dock_height - state.config.dock.bottom_margin - 20.0)
-        .max(0.0);
+    let resting_top =
+        (surface_h - frame.dock_height - state.config.dock.bottom_margin - 20.0).max(0.0);
     let active_top = (frame.dock_top + frame.dock_height - max_icon_height - 16.0)
         .min(frame.dock_top)
         .min(resting_top);
@@ -513,10 +589,7 @@ fn in_dock_zone(
     let resting_top = (surface_height - last_frame.dock_height - bottom_margin - 44.0).max(0.0);
     let dock_top = (last_frame.dock_top - 44.0).min(resting_top).max(0.0);
     let dock_bottom = surface_height;
-    cx >= dock_left
-        && cx <= dock_right
-        && cy >= dock_top
-        && cy < dock_bottom
+    cx >= dock_left && cx <= dock_right && cy >= dock_top && cy < dock_bottom
 }
 
 #[test]
@@ -540,6 +613,8 @@ fn run_event_loop(
     tray_host: &Option<SystemTrayHost>,
     tray_drawer: &mut Option<TrayDrawerPopup>,
     clock_popup: &mut Option<ClockCalendarPopup>,
+    ime_popup: &mut Option<ImeSwitcherPopup>,
+    tooltip_popup: &mut Option<DockTooltipPopup>,
     preview: &mut Option<DwmThumbnailPreview>,
     launcher: &mut Option<QuickSearchPopup>,
     appbar: &mut Option<AppBarReservation>,
@@ -560,35 +635,52 @@ fn run_event_loop(
     #[cfg(windows)]
     {
         use dock_core::{
-            search_dock, ContextMenuAction, MultiMonitorMode, PinnedAppConfig, SearchResult,
-            SearchResultKind,
+            search_spotlight, ContextMenuAction, MultiMonitorMode, PinnedAppConfig, SearchCategory,
+            SearchIndex, SearchResult, SearchResultKind,
         };
         use dock_win32::fullscreen::{is_foreground_maximized, is_fullscreen_app_active};
-        use dock_win32::{launch_or_activate, toggle_or_launch_app};
-        use dock_win32::launcher::{LauncherEvent, LauncherKeyOutcome};
+        use dock_win32::launcher::{
+            copy_text_to_clipboard, scan_spotlight_index, LauncherEvent, LauncherKeyOutcome,
+        };
         use dock_win32::menu::{close_window, show_dock_context_menu, DockMenuFlags};
         use dock_win32::sysinfo::{
             cursor_pos, is_cursor_at_bottom_edge, lock_workstation, monitor_at_cursor,
             open_winx_menu, set_start_with_windows,
         };
         use dock_win32::window::WindowUiEvent;
+        use dock_win32::{launch_or_activate, toggle_or_launch_app};
         use std::time::{Duration, Instant};
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
         };
 
         let (ime_tx, ime_rx) = std::sync::mpsc::sync_channel(1);
-        if left_widgets.iter().chain(right_widgets.iter()).any(|w| w.id() == "ime") {
+        if left_widgets
+            .iter()
+            .chain(right_widgets.iter())
+            .any(|w| w.id() == "ime")
+        {
             let dock = window.raw_hwnd;
-            let _ = std::thread::Builder::new().name("dock-ime".into()).spawn(move || {
-                loop {
+            let _ = std::thread::Builder::new()
+                .name("dock-ime".into())
+                .spawn(move || loop {
                     let label = dock_win32::sysinfo::current_input_method_label(dock);
-                    if ime_tx.send(label).is_err() { break; }
+                    if ime_tx.send(label).is_err() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(500));
-                }
-            });
+                });
         }
 
+        let (index_tx, index_rx) = std::sync::mpsc::sync_channel::<SearchIndex>(1);
+        let _ = std::thread::Builder::new()
+            .name("dock-spotlight-index".into())
+            .spawn(move || {
+                let _ = index_tx.send(scan_spotlight_index());
+            });
+        let mut spotlight_index = SearchIndex::default();
+        let mut current_search_query = String::new();
+        let mut current_search_category = SearchCategory::All;
         let mut last_frame = last_frame;
         let mut last_tick = Instant::now();
         let mut last_slow_poll = Instant::now();
@@ -638,23 +730,50 @@ fn run_event_loop(
             }
 
             if let Ok(Some(label)) = ime_rx.try_recv() {
-                let ctx = WidgetContext { ime_label: Some(label), ..Default::default() };
-                for widget in left_widgets.iter_mut().chain(right_widgets.iter_mut()).filter(|w| w.id() == "ime") {
+                let ctx = WidgetContext {
+                    ime_label: Some(label),
+                    ..Default::default()
+                };
+                for widget in left_widgets
+                    .iter_mut()
+                    .chain(right_widgets.iter_mut())
+                    .filter(|w| w.id() == "ime")
+                {
                     needs_redraw |= widget.update(&ctx);
                 }
             }
 
+            if let Ok(idx) = index_rx.try_recv() {
+                spotlight_index = idx;
+                if let Some(l) = launcher.as_ref().filter(|l| l.is_visible()) {
+                    current_search_results = search_spotlight(
+                        &current_search_query,
+                        current_search_category,
+                        state,
+                        &spotlight_index,
+                        7,
+                    );
+                    l.set_results(&current_search_results);
+                }
+            }
             // 1. Drain Dock UI events from `wnd_proc`.
             for ev in window.poll_events() {
-                if matches!(&ev, WindowUiEvent::LeftDown { .. } | WindowUiEvent::MiddleClick { .. }
-                    | WindowUiEvent::MouseWheel { .. } | WindowUiEvent::QuickSearchHotkey
-                    | WindowUiEvent::FilesDropped(_) | WindowUiEvent::ToggleDockHotkey)
-                {
+                if matches!(
+                    &ev,
+                    WindowUiEvent::LeftDown { .. }
+                        | WindowUiEvent::MiddleClick { .. }
+                        | WindowUiEvent::MouseWheel { .. }
+                        | WindowUiEvent::QuickSearchHotkey
+                        | WindowUiEvent::FilesDropped(_)
+                        | WindowUiEvent::ToggleDockHotkey
+                ) {
                     state.hovered_item = None;
                     state.hover_preview = None;
                     preview_due = None;
                     preview_visible = false;
-                    if let Some(p) = preview.as_mut() { p.hide(); }
+                    if let Some(p) = preview.as_mut() {
+                        p.hide();
+                    }
                     needs_redraw = true;
                 }
                 match ev {
@@ -680,14 +799,12 @@ fn run_event_loop(
                                 } else {
                                     (pinned_count, state.items.len())
                                 };
-                                if let Some(target_idx) =
-                                    MagnificationEngine::nearest_slot_in_range(
-                                        &last_frame,
-                                        x,
-                                        range_start,
-                                        range_end,
-                                    )
-                                {
+                                if let Some(target_idx) = MagnificationEngine::nearest_slot_in_range(
+                                    &last_frame,
+                                    x,
+                                    range_start,
+                                    range_end,
+                                ) {
                                     if state.apply(DockEvent::ReorderPinned {
                                         from: drag.item_index,
                                         to: target_idx,
@@ -711,12 +828,15 @@ fn run_event_loop(
                                     p.hide();
                                 }
                                 preview_visible = false;
-                                preview_due = state.hover_preview.as_ref()
+                                preview_due = state
+                                    .hover_preview
+                                    .as_ref()
                                     .map(|_| Instant::now() + Duration::from_millis(180));
                                 needs_redraw = true;
                             }
-                            let hovered_widget = MagnificationEngine::hit_test_widget(&last_frame, x, y)
-                                .map(|w| w.model.widget_id.clone());
+                            let hovered_widget =
+                                MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                                    .map(|w| w.model.widget_id.clone());
                             if state.apply(DockEvent::HoveredWidgetChanged(hovered_widget)) {
                                 needs_redraw = true;
                             }
@@ -724,14 +844,24 @@ fn run_event_loop(
                     }
                     WindowUiEvent::PointerLeft => {
                         // Ignore synthetic leave messages while the wake animation changes hit bounds.
-                        if state.wake_revealed && state.drag.is_none()
-                            && cursor_pos().is_some_and(|pos| in_dock_zone(&last_frame, pos,
-                                (window.origin_x, window.origin_y), window.height as f32,
-                                state.config.dock.bottom_margin))
+                        if state.wake_revealed
+                            && state.drag.is_none()
+                            && cursor_pos().is_some_and(|pos| {
+                                in_dock_zone(
+                                    &last_frame,
+                                    pos,
+                                    (window.origin_x, window.origin_y),
+                                    window.height as f32,
+                                    state.config.dock.bottom_margin,
+                                )
+                            })
                         {
                             continue;
                         }
-                        if state.drag.is_some_and(|d| d.is_dragging && d.item_index < state.pinned_count()) {
+                        if state
+                            .drag
+                            .is_some_and(|d| d.is_dragging && d.item_index < state.pinned_count())
+                        {
                             let _ = state.config.save_to_path(config_path);
                         }
                         if state.apply(DockEvent::PointerLeft) {
@@ -744,16 +874,20 @@ fn run_event_loop(
                     }
                     WindowUiEvent::LeftDown { x, y } => {
                         pressed_icon = false;
-                        pressed_widget = MagnificationEngine::hit_test_widget(&last_frame,x,y)
+                        pressed_widget = MagnificationEngine::hit_test_widget(&last_frame, x, y)
                             .map(|w| w.model.widget_id.clone());
                         if pressed_widget.as_deref() != Some("clock") {
-                            if let Some(c) = clock_popup.as_mut() { c.hide(); }
+                            if let Some(c) = clock_popup.as_mut() {
+                                c.hide();
+                            }
                         }
                         if pressed_widget.as_deref() != Some("tray") {
-                            if let Some(d) = tray_drawer.as_mut() { d.hide(); }
+                            if let Some(d) = tray_drawer.as_mut() {
+                                d.hide();
+                            }
                         }
                         pressed_wake = state.is_wake_pill_mode()
-                            && MagnificationEngine::hit_test_wake_pill(&last_frame,x,y);
+                            && MagnificationEngine::hit_test_wake_pill(&last_frame, x, y);
                         if state.is_wake_pill_mode() {
                             continue;
                         }
@@ -766,9 +900,12 @@ fn run_event_loop(
                         let widget_down = pressed_widget.take();
                         let wake_down = std::mem::take(&mut pressed_wake);
                         let icon_down = std::mem::take(&mut pressed_icon);
-                        if icon_down && state.drag.is_none() { continue; }
+                        if icon_down && state.drag.is_none() {
+                            continue;
+                        }
                         if state.is_wake_pill_mode() {
-                            if wake_down && MagnificationEngine::hit_test_wake_pill(&last_frame, x, y)
+                            if wake_down
+                                && MagnificationEngine::hit_test_wake_pill(&last_frame, x, y)
                                 && state.apply(DockEvent::WakeBarClicked)
                             {
                                 physics.set_hidden_progress(state.is_hidden());
@@ -790,10 +927,14 @@ fn run_event_loop(
                             needs_redraw = true;
                         } else if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             if let Some(item) = state.items.get(idx) {
-                                let hwnds: Vec<u64> =
-                                    item.windows.iter().filter(|w| {
+                                let hwnds: Vec<u64> = item
+                                    .windows
+                                    .iter()
+                                    .filter(|w| {
                                         dock_win32::window_matches_process(w.hwnd, w.process_id)
-                                    }).map(|w| w.hwnd).collect();
+                                    })
+                                    .map(|w| w.hwnd)
+                                    .collect();
                                 // A stale dynamic item must never relaunch a closed app.
                                 if hwnds.is_empty() && !item.pinned {
                                     pending_window_resync = Some(Instant::now());
@@ -807,46 +948,81 @@ fn run_event_loop(
                                     warn!(app = %item.name, %err, "toggle/launch failed");
                                 }
                                 let due = Instant::now() + Duration::from_millis(120);
-                                pending_window_resync = Some(pending_window_resync.unwrap_or(due).min(due));
+                                pending_window_resync =
+                                    Some(pending_window_resync.unwrap_or(due).min(due));
                             }
                         } else if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
                             let wid = hit_w.model.widget_id.clone();
-                            let anchor = window.client_to_screen(
-                                hit_w.left + hit_w.width * 0.5,
-                                hit_w.top,
-                            );
-                            if widget_down.as_ref() != Some(&wid) || state.is_hidden() || wake_down { continue; }
-                            // Dismiss hover tooltip immediately before opening Tray/Start/Search popups
-                            // so the tooltip pill never covers the bottom row of Windows flyouts.
+                            let anchor =
+                                window.client_to_screen(hit_w.left + hit_w.width * 0.5, hit_w.top);
+                            if widget_down.as_ref() != Some(&wid) || state.is_hidden() || wake_down
+                            {
+                                continue;
+                            }
                             let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
-                            let _ = renderer.render_frame(
-                                &last_frame,
-                                &state.items,
-                                icons,
-                                &effective_appearance(&state.config.appearance, backdrop.is_some()),
-                                state.config.dock.corner_radius,
-                                FrameExtras {
-                                    hovered_item: None,
-                                    hovered_widget: None,
-                                    dragged_item: None,
-                                    show_tooltip: false,
-                                    show_wake_pill: state.is_wake_pill_mode(),
-                                    wake_pill_hovered: false,
-                                },
-                            );
+                            if let Some(t) = tooltip_popup.as_mut() {
+                                t.hide();
+                            }
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
-                                    execute_widget_action(
-                                        w.on_click(),
-                                        anchor,
-                                        window.current_monitor_rect(),
-                                        state,
-                                        tray_host,
-                                        tray_drawer,
-                                        clock_popup,
-                                    );
+                                    let action = w.on_click();
+                                    if matches!(action, dock_core::WidgetAction::OpenWindowsSearch)
+                                    {
+                                        if let Some(t) = tooltip_popup.as_mut() {
+                                            t.hide();
+                                        }
+                                        if let Some(i) = ime_popup.as_mut() {
+                                            i.hide();
+                                        }
+                                        if let Some(d) = tray_drawer.as_mut() {
+                                            d.hide();
+                                        }
+                                        if let Some(c) = clock_popup.as_mut() {
+                                            c.hide();
+                                        }
+                                        if let Some(l) = launcher.as_mut() {
+                                            if l.is_visible() {
+                                                l.hide();
+                                            } else {
+                                                if let Some(p) = preview.as_mut() {
+                                                    p.hide();
+                                                }
+                                                current_search_query.clear();
+                                                current_search_category = SearchCategory::All;
+                                                current_search_results = search_spotlight(
+                                                    "",
+                                                    current_search_category,
+                                                    state,
+                                                    &spotlight_index,
+                                                    7,
+                                                );
+                                                l.set_results(&current_search_results);
+                                                let mon =
+                                                    monitor_at_cursor().unwrap_or_else(|| {
+                                                        window.current_monitor_rect()
+                                                    });
+                                                l.show(
+                                                    mon,
+                                                    state.config.appearance.theme.is_dark(),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        execute_widget_action(
+                                            action,
+                                            window.raw_hwnd,
+                                            anchor,
+                                            window.current_monitor_rect(),
+                                            state,
+                                            tray_host,
+                                            tray_drawer,
+                                            clock_popup,
+                                            ime_popup,
+                                            launcher,
+                                        );
+                                    }
                                     needs_redraw = true;
                                     break;
                                 }
@@ -860,7 +1036,9 @@ fn run_event_loop(
                         // MyDockFinder-style middle click on a Dock icon launches a new app instance.
                         if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             if let Some(item) = state.items.get(idx) {
-                                if !item.executable.trim().is_empty() && !item.executable.starts_with("pid:") {
+                                if !item.executable.trim().is_empty()
+                                    && !item.executable.starts_with("pid:")
+                                {
                                     physics.trigger_bounce(idx);
                                     needs_redraw = true;
                                     if let Err(err) = launch_or_activate(&item.executable, None) {
@@ -871,14 +1049,21 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::MouseWheel { x, y, delta } => {
-                        if state.is_hidden() || state.drag.is_some() || delta == 0 { continue; }
+                        if state.is_hidden() || state.drag.is_some() || delta == 0 {
+                            continue;
+                        }
                         if let Some(idx) = MagnificationEngine::hit_test(&last_frame, x, y) {
                             // Scrolling over a multi-window running app icon cycles between its windows.
                             if let Some(item) = state.items.get(idx) {
                                 if item.windows.len() > 1 {
-                                    let handles = item.windows.iter()
-                                        .filter(|w| dock_win32::window_matches_process(w.hwnd, w.process_id))
-                                        .map(|w| w.hwnd).collect();
+                                    let handles = item
+                                        .windows
+                                        .iter()
+                                        .filter(|w| {
+                                            dock_win32::window_matches_process(w.hwnd, w.process_id)
+                                        })
+                                        .map(|w| w.hwnd)
+                                        .collect();
                                     let active = unsafe {
                                         windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as u64
                                     };
@@ -890,24 +1075,24 @@ fn run_event_loop(
                                 }
                             }
                         }
-                        if let Some(hit_w) =
-                            MagnificationEngine::hit_test_widget(&last_frame, x, y)
+                        if let Some(hit_w) = MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
                             let wid = hit_w.model.widget_id.clone();
-                            let anchor = window.client_to_screen(
-                                hit_w.left + hit_w.width * 0.5,
-                                hit_w.top,
-                            );
+                            let anchor =
+                                window.client_to_screen(hit_w.left + hit_w.width * 0.5, hit_w.top);
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
                                     execute_widget_action(
                                         w.on_scroll(delta),
+                                        window.raw_hwnd,
                                         anchor,
                                         window.current_monitor_rect(),
                                         state,
                                         tray_host,
                                         tray_drawer,
                                         clock_popup,
+                                        ime_popup,
+                                        launcher,
                                     );
                                     needs_redraw = true;
                                     break;
@@ -929,8 +1114,18 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::ToggleDockHotkey => {
-                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
-                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
+                        if let Some(t) = tooltip_popup.as_mut() {
+                            t.hide();
+                        }
+                        if let Some(i) = ime_popup.as_mut() {
+                            i.hide();
+                        }
+                        if let Some(d) = tray_drawer.as_mut() {
+                            d.hide();
+                        }
+                        if let Some(c) = clock_popup.as_mut() {
+                            c.hide();
+                        }
                         if state.apply(DockEvent::ToggleManualHide) {
                             physics.set_hidden_progress(state.is_hidden());
                             if state.is_hidden() {
@@ -942,8 +1137,18 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::QuickSearchHotkey => {
-                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
-                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
+                        if let Some(t) = tooltip_popup.as_mut() {
+                            t.hide();
+                        }
+                        if let Some(i) = ime_popup.as_mut() {
+                            i.hide();
+                        }
+                        if let Some(d) = tray_drawer.as_mut() {
+                            d.hide();
+                        }
+                        if let Some(c) = clock_popup.as_mut() {
+                            c.hide();
+                        }
                         if let Some(l) = launcher.as_mut() {
                             if l.is_visible() {
                                 l.hide();
@@ -951,11 +1156,19 @@ fn run_event_loop(
                                 if let Some(p) = preview.as_mut() {
                                     p.hide();
                                 }
-                                current_search_results = search_dock("", state, 8);
+                                current_search_query.clear();
+                                current_search_category = SearchCategory::All;
+                                current_search_results = search_spotlight(
+                                    "",
+                                    current_search_category,
+                                    state,
+                                    &spotlight_index,
+                                    7,
+                                );
                                 l.set_results(&current_search_results);
                                 let mon = monitor_at_cursor()
                                     .unwrap_or_else(|| window.current_monitor_rect());
-                                l.show(mon);
+                                l.show(mon, state.config.appearance.theme.is_dark());
                             }
                         }
                     }
@@ -975,6 +1188,12 @@ fn run_event_loop(
                         }
                         if let Some(c) = clock_popup.as_mut() {
                             c.hide();
+                        }
+                        if let Some(t) = tooltip_popup.as_mut() {
+                            t.hide();
+                        }
+                        if let Some(i) = ime_popup.as_mut() {
+                            i.hide();
                         }
                         // Clear hover tooltips and repaint once before the blocking Win32 popup menu
                         // so no black tooltip pill lingers behind the menu.
@@ -1039,10 +1258,20 @@ fn run_event_loop(
                             match action {
                                 ContextMenuAction::OpenOrFocus => {
                                     if let Some(item) = hit_item {
-                                        let existing = item.windows.iter().find(|w| {
-                                            dock_win32::window_matches_process(w.hwnd, w.process_id)
-                                        }).map(|w| w.hwnd);
-                                        if existing.is_none() && (item.is_running() || item.executable.starts_with("pid:")) {
+                                        let existing = item
+                                            .windows
+                                            .iter()
+                                            .find(|w| {
+                                                dock_win32::window_matches_process(
+                                                    w.hwnd,
+                                                    w.process_id,
+                                                )
+                                            })
+                                            .map(|w| w.hwnd);
+                                        if existing.is_none()
+                                            && (item.is_running()
+                                                || item.executable.starts_with("pid:"))
+                                        {
                                             continue;
                                         }
                                         let _ = launch_or_activate(&item.executable, existing);
@@ -1078,7 +1307,10 @@ fn run_event_loop(
                                 ContextMenuAction::CloseAllWindows => {
                                     if let Some(item) = hit_item {
                                         for w in &item.windows {
-                                            if dock_win32::window_matches_process(w.hwnd, w.process_id) {
+                                            if dock_win32::window_matches_process(
+                                                w.hwnd,
+                                                w.process_id,
+                                            ) {
                                                 close_window(w.hwnd);
                                             }
                                         }
@@ -1124,7 +1356,8 @@ fn run_event_loop(
                                     let want_hide = taskbar_guard.is_none();
                                     if want_hide {
                                         (*watchdog, *taskbar_guard) = hide_with_watchdog();
-                                        state.config.dock.hide_native_taskbar = taskbar_guard.is_some();
+                                        state.config.dock.hide_native_taskbar =
+                                            taskbar_guard.is_some();
                                     } else {
                                         state.config.dock.hide_native_taskbar = false;
                                         *taskbar_guard = None;
@@ -1143,10 +1376,8 @@ fn run_event_loop(
                                     if !config_path.exists() {
                                         let _ = state.config.save_to_path(config_path);
                                     }
-                                    let _ = launch_or_activate(
-                                        &config_path.to_string_lossy(),
-                                        None,
-                                    );
+                                    let _ =
+                                        launch_or_activate(&config_path.to_string_lossy(), None);
                                 }
                                 ContextMenuAction::QuitDock => return,
                             }
@@ -1167,7 +1398,25 @@ fn run_event_loop(
                     }
                     match lev {
                         LauncherEvent::QueryChanged(query) => {
-                            current_search_results = search_dock(&query, state, 8);
+                            current_search_query = query;
+                            current_search_results = search_spotlight(
+                                &current_search_query,
+                                current_search_category,
+                                state,
+                                &spotlight_index,
+                                7,
+                            );
+                            l.set_results(&current_search_results);
+                        }
+                        LauncherEvent::CategoryChanged(cat) => {
+                            current_search_category = cat;
+                            current_search_results = search_spotlight(
+                                &current_search_query,
+                                current_search_category,
+                                state,
+                                &spotlight_index,
+                                7,
+                            );
                             l.set_results(&current_search_results);
                         }
                         LauncherEvent::ExecuteSelected(idx) => {
@@ -1180,6 +1429,13 @@ fn run_event_loop(
                                     SearchResultKind::PinnedApp { executable } => {
                                         let _ = launch_or_activate(&executable, None);
                                     }
+                                    SearchResultKind::InstalledApp { path }
+                                    | SearchResultKind::LocalFile { path } => {
+                                        let _ = launch_or_activate(&path, None);
+                                    }
+                                    SearchResultKind::CalculatorResult { value } => {
+                                        let _ = copy_text_to_clipboard(&value);
+                                    }
                                     SearchResultKind::SystemCommand { command_id } => {
                                         match command_id {
                                             "lock" => lock_workstation(),
@@ -1188,6 +1444,12 @@ fn run_event_loop(
                                             }
                                             "taskmgr" => {
                                                 let _ = launch_or_activate("taskmgr.exe", None);
+                                            }
+                                            "control" => {
+                                                let _ = launch_or_activate("control.exe", None);
+                                            }
+                                            "explorer" => {
+                                                let _ = launch_or_activate("explorer.exe", None);
                                             }
                                             "toggle_blocks" => {
                                                 state.config.appearance.separate_blocks =
@@ -1235,7 +1497,8 @@ fn run_event_loop(
                 }
                 // Schedule a follow-up sync 260ms later so Windows minimize animations finish
                 // and `IsIconic(hwnd)` reflects the final minimized state cleanly.
-                pending_window_resync.get_or_insert_with(|| Instant::now() + Duration::from_millis(260));
+                pending_window_resync
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(260));
                 let maximized =
                     is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
                 if state.apply(DockEvent::MaximizedChanged(maximized)) {
@@ -1266,7 +1529,7 @@ fn run_event_loop(
             if now.duration_since(last_edge_poll) >= Duration::from_millis(120) {
                 last_edge_poll = now;
                 needs_redraw |= retry_frame;
-                if let (Some(host),Some(drawer))=(tray_host.as_ref(),tray_drawer.as_mut()) {
+                if let (Some(host), Some(drawer)) = (tray_host.as_ref(), tray_drawer.as_mut()) {
                     if drawer.is_visible() {
                         drawer.refresh(host.snapshot_icons());
                     }
@@ -1276,9 +1539,13 @@ fn run_event_loop(
                 // area (even if Windows drops WM_MOUSELEAVE on WS_EX_NOACTIVATE popups).
                 if (state.wake_revealed || state.pointer_pos.is_some()) && state.drag.is_none() {
                     if let Some((sx, sy)) = cursor_pos() {
-                        let inside = in_dock_zone(&last_frame, (sx, sy),
-                            (window.origin_x, window.origin_y), window.height as f32,
-                            state.config.dock.bottom_margin);
+                        let inside = in_dock_zone(
+                            &last_frame,
+                            (sx, sy),
+                            (window.origin_x, window.origin_y),
+                            window.height as f32,
+                            state.config.dock.bottom_margin,
+                        );
                         if !inside && state.apply(DockEvent::PointerLeft) {
                             physics.set_hidden_progress(state.is_hidden());
                             if let Some(p) = preview.as_mut() {
@@ -1290,16 +1557,20 @@ fn run_event_loop(
                 }
 
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
-                    && state.pointer_pos.is_none() && state.drag.is_none()
+                    && state.pointer_pos.is_none()
+                    && state.drag.is_none()
                     && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
                     && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
+                    && !ime_popup.as_ref().is_some_and(|i| i.is_visible())
                 {
                     if let Some(mon) = monitor_at_cursor() {
-                        let previous_size = (window.width,window.height);
+                        let previous_size = (window.width, window.height);
                         if window.move_to_monitor(mon) {
                             state.wake_pill_hovered = false;
                             if previous_size != (window.width, window.height) {
-                                if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
+                                if let Err(err) =
+                                    renderer.resize(window.width as u32, window.height as u32)
+                                {
                                     warn!(%err, "failed to resize swapchain after monitor change");
                                 }
                             }
@@ -1333,7 +1604,10 @@ fn run_event_loop(
             if now.duration_since(last_slow_poll) >= Duration::from_secs(1) {
                 last_slow_poll = now;
 
-                if watchdog.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
+                if watchdog
+                    .as_mut()
+                    .is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+                {
                     warn!("watchdog unavailable, restoring taskbar");
                     *watchdog = None;
                     *taskbar_guard = None;
@@ -1386,28 +1660,41 @@ fn run_event_loop(
             }
 
             // Revalidate after sync, visibility transitions and synthetic pointer leave.
-            let valid_preview = !state.is_hidden() && state.drag.is_none()
+            let valid_preview = !state.is_hidden()
+                && state.drag.is_none()
                 && !launcher.as_ref().is_some_and(|l| l.is_visible())
                 && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
                 && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
+                && !ime_popup.as_ref().is_some_and(|i| i.is_visible())
                 && state.hover_preview.as_ref().is_some_and(|hp| {
                     state.hovered_item == Some(hp.item_index)
                         && hp.windows.first().is_some_and(|w| {
-                            state.items.get(hp.item_index).and_then(|i| i.windows.first())
-                                .is_some_and(|live| (live.hwnd, live.process_id) == (w.hwnd, w.process_id))
+                            state
+                                .items
+                                .get(hp.item_index)
+                                .and_then(|i| i.windows.first())
+                                .is_some_and(|live| {
+                                    (live.hwnd, live.process_id) == (w.hwnd, w.process_id)
+                                })
                         })
                 });
             if !valid_preview {
                 preview_due = None;
                 if preview_visible {
-                    if let Some(p) = preview.as_mut() { p.hide(); }
+                    if let Some(p) = preview.as_mut() {
+                        p.hide();
+                    }
                     preview_visible = false;
                     needs_redraw = true;
                 }
             } else if preview_due.is_some_and(|due| now >= due) {
                 preview_due = None;
-                if preview.is_some() && state.hover_preview.as_ref().and_then(|hp| hp.windows.first())
-                    .is_some_and(|w| dock_win32::window_matches_process(w.hwnd, w.process_id))
+                if preview.is_some()
+                    && state
+                        .hover_preview
+                        .as_ref()
+                        .and_then(|hp| hp.windows.first())
+                        .is_some_and(|w| dock_win32::window_matches_process(w.hwnd, w.process_id))
                 {
                     sync_dwm_preview(window, state, preview);
                     preview_visible = true;
@@ -1418,9 +1705,19 @@ fn run_event_loop(
             if needs_redraw {
                 let left_models = collect_widget_models(left_widgets);
                 let right_models = collect_widget_models(right_widgets);
-                let (want_w, want_h) = desired_dock_surface_size(state, &left_models, &right_models);
+                let expand_for_mag = !state.is_wake_pill_mode()
+                    && !state.is_hidden()
+                    && state.config.magnification.enabled
+                    && !state.items.is_empty()
+                    && (state.hovered_item.is_some()
+                        || state.drag.is_some()
+                        || physics.has_active_icon_motion());
+                let (want_w, want_h, want_bottom) =
+                    desired_dock_surface_size(state, &left_models, &right_models, expand_for_mag);
+                let was_wake =
+                    window.height == WAKE_SURFACE_HEIGHT && window.width == WAKE_SURFACE_WIDTH;
                 let (old_ox, old_oy) = (window.origin_x, window.origin_y);
-                if window.sync_compact_bounds(want_w, want_h) {
+                if window.sync_compact_bounds(want_w, want_h, want_bottom) {
                     if let Some((px, py)) = &mut state.pointer_pos {
                         *px += old_ox.saturating_sub(window.origin_x) as f32;
                         *py += old_oy.saturating_sub(window.origin_y) as f32;
@@ -1430,15 +1727,29 @@ fn run_event_loop(
                         drag.start_x += dx;
                         drag.current_x += dx;
                     }
-                    state.hovered_item = None;
-                    state.hovered_widget = None;
-                    state.hover_preview = None;
-                    preview_due = None;
-                    preview_visible = false;
-                    if let Some(p) = preview.as_mut() { p.hide(); }
+                    if state.is_wake_pill_mode() != was_wake || state.manually_hidden {
+                        state.hovered_item = None;
+                        state.hovered_widget = None;
+                        state.hover_preview = None;
+                        preview_due = None;
+                        preview_visible = false;
+                        if let Some(p) = preview.as_mut() {
+                            p.hide();
+                        }
+                        if let Some(t) = tooltip_popup.as_mut() {
+                            t.hide();
+                        }
+                    }
                     if state.manually_hidden {
-                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
-                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
+                        if let Some(i) = ime_popup.as_mut() {
+                            i.hide();
+                        }
+                        if let Some(d) = tray_drawer.as_mut() {
+                            d.hide();
+                        }
+                        if let Some(c) = clock_popup.as_mut() {
+                            c.hide();
+                        }
                     }
                     if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
                         warn!(%err, "failed to resize swapchain for compact dock bounds");
@@ -1449,6 +1760,8 @@ fn run_event_loop(
                 } else {
                     state.pointer_pos.map(|(x, _)| x)
                 };
+                let mut surface_dock_cfg = state.config.dock.clone();
+                surface_dock_cfg.bottom_margin = 2.;
                 last_frame = physics.step_three_zone(
                     &left_models,
                     state.items.len(),
@@ -1457,7 +1770,7 @@ fn run_event_loop(
                     window.width as f32,
                     window.height as f32,
                     dt,
-                    &state.config.dock,
+                    &surface_dock_cfg,
                     &state.config.magnification,
                 );
                 update_hit_bounds(
@@ -1474,13 +1787,25 @@ fn run_event_loop(
                         .iter()
                         .position(|w| w.model.widget_id == wid)
                 });
+                let allow_tooltip = !preview_visible
+                    && state.drag.is_none()
+                    && !launcher.as_ref().is_some_and(|l| l.is_visible())
+                    && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
+                    && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
+                    && !ime_popup.as_ref().is_some_and(|i| i.is_visible());
+                sync_floating_tooltip(
+                    window,
+                    state,
+                    &last_frame,
+                    hovered_widget_idx,
+                    allow_tooltip,
+                    tooltip_popup,
+                );
                 let extras = FrameExtras {
                     hovered_item: state.hovered_item,
                     hovered_widget: hovered_widget_idx,
                     dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
-                    show_tooltip: !preview_visible
-                        && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
-                        && !tray_drawer.as_ref().is_some_and(|d| d.is_visible()),
+                    show_tooltip: false,
                     show_wake_pill: state.is_wake_pill_mode(),
                     wake_pill_hovered: state.wake_pill_hovered,
                 };
@@ -1511,6 +1836,8 @@ fn run_event_loop(
             tray_host,
             tray_drawer,
             clock_popup,
+            ime_popup,
+            tooltip_popup,
             preview,
             launcher,
             appbar,
@@ -1534,43 +1861,127 @@ fn run_event_loop(
 
 #[cfg(any(windows, test))]
 fn unread_summaries(state: &DockState) -> Vec<dock_win32::clock_popup::NotificationSummary> {
-    state.items.iter().filter_map(|item| {
-        let count = item.unread_badge.filter(|&n| n > 0)?;
-        let win = item.windows.iter().find(|w| {
-            w.hwnd != 0 && w.process_id != 0 && dock_core::state::parse_unread_badge(&w.title).is_some()
-        })?;
-        Some(dock_win32::clock_popup::NotificationSummary {
-            app_name: item.name.clone(),
-            count,
-            hwnd: win.hwnd,
-            process_id: win.process_id,
+    state
+        .items
+        .iter()
+        .filter_map(|item| {
+            let count = item.unread_badge.filter(|&n| n > 0)?;
+            let win = item.windows.iter().find(|w| {
+                w.hwnd != 0
+                    && w.process_id != 0
+                    && dock_core::state::parse_unread_badge(&w.title).is_some()
+            })?;
+            Some(dock_win32::clock_popup::NotificationSummary {
+                app_name: item.name.clone(),
+                count,
+                hwnd: win.hwnd,
+                process_id: win.process_id,
+            })
         })
-    }).take(2).collect()
+        .take(2)
+        .collect()
 }
 
 #[test]
 fn unread_summary_targets_the_window_with_the_badge() {
     let mut state = DockState::new(DockConfig::default());
     let win = |hwnd, title: &str| dock_core::WindowInfo {
-        hwnd, process_id: 12, title: title.into(), executable_path: "chat.exe".into(),
-        is_foreground: false, is_minimized: false,
+        hwnd,
+        process_id: 12,
+        title: title.into(),
+        executable_path: "chat.exe".into(),
+        is_foreground: false,
+        is_minimized: false,
     };
-    state.apply(DockEvent::WindowsSynced(vec![win(1, "Chat"), win(2, "(4) Chat")]));
+    state.apply(DockEvent::WindowsSynced(vec![
+        win(1, "Chat"),
+        win(2, "(4) Chat"),
+    ]));
     let rows = unread_summaries(&state);
-    assert_eq!((rows[0].hwnd, rows[0].process_id, rows[0].count), (2, 12, 4));
+    assert_eq!(
+        (rows[0].hwnd, rows[0].process_id, rows[0].count),
+        (2, 12, 4)
+    );
     state.apply(DockEvent::WindowsSynced(vec![win(1, "Chat")]));
     assert!(unread_summaries(&state).is_empty());
 }
 
 #[cfg(windows)]
+fn sync_floating_tooltip(
+    window: &DockWindowHandle,
+    state: &DockState,
+    layout: &DockLayoutFrame,
+    hovered_widget_idx: Option<usize>,
+    allow_tooltip: bool,
+    tooltip_popup: &mut Option<DockTooltipPopup>,
+) {
+    let Some(tip) = tooltip_popup.as_mut() else {
+        return;
+    };
+    if !allow_tooltip {
+        tip.hide();
+        return;
+    }
+    let dark = state.config.appearance.theme.is_dark();
+    if state.is_wake_pill_mode() {
+        if state.wake_pill_hovered {
+            let wp = layout.wake_pill;
+            let (sx, sy) = window.client_to_screen(wp.left + wp.width * 0.5, wp.top);
+            tip.show("点击唤出 Dock", sx, sy, window.current_monitor_rect(), dark);
+        } else {
+            tip.hide();
+        }
+        return;
+    }
+    if state.is_hidden() {
+        tip.hide();
+        return;
+    }
+    let target = if let Some(idx) = state.hovered_item {
+        layout
+            .items
+            .get(idx)
+            .zip(state.items.get(idx))
+            .map(|(slot, item)| (slot.center_x, slot.bottom_y - slot.size, item.name.clone()))
+    } else if let Some(i) = hovered_widget_idx {
+        layout.widgets.get(i).map(|w| {
+            let label = match w.model.widget_id.as_str() {
+                "start" => "开始",
+                "search" => "聚焦搜索 (Alt+Space)",
+                "sysmon" => "任务管理器",
+                "media" => "播放 / 暂停",
+                "volume" => "滚轮调音量 · 点击静音",
+                "tray" => "隐藏的图标",
+                "pixpin" => "PixPin 截图",
+                "ime" => "输入法切换",
+                "clock" => "日历与通知",
+                other => other,
+            };
+            (w.left + w.width * 0.5, w.top, label.to_string())
+        })
+    } else {
+        None
+    };
+    if let Some((cx, top, label)) = target {
+        let (sx, sy) = window.client_to_screen(cx, top);
+        tip.show(&label, sx, sy, window.current_monitor_rect(), dark);
+    } else {
+        tip.hide();
+    }
+}
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn execute_widget_action(
     action: dock_core::WidgetAction,
+    dock_hwnd: usize,
     anchor_screen: (i32, i32),
     monitor: dock_win32::MonitorRect,
     state: &DockState,
     tray_host: &Option<SystemTrayHost>,
     tray_drawer: &mut Option<TrayDrawerPopup>,
     clock_popup: &mut Option<ClockCalendarPopup>,
+    ime_popup: &mut Option<ImeSwitcherPopup>,
+    launcher: &mut Option<QuickSearchPopup>,
 ) {
     use dock_core::WidgetAction;
     use dock_win32::launch_or_activate;
@@ -1584,9 +1995,29 @@ fn execute_widget_action(
     let dark = state.config.appearance.theme.is_dark();
 
     match action {
-        WidgetAction::OpenStartMenu => open_start_menu(),
+        WidgetAction::OpenStartMenu => {
+            if let Some(c) = clock_popup.as_mut() {
+                c.hide();
+            }
+            if let Some(d) = tray_drawer.as_mut() {
+                d.hide();
+            }
+            if let Some(i) = ime_popup.as_mut() {
+                i.hide();
+            }
+            if let Some(l) = launcher.as_mut() {
+                l.hide();
+            }
+            open_start_menu();
+        }
         WidgetAction::OpenWindowsSearch => open_windows_search(),
         WidgetAction::ToggleTrayOverflow => {
+            if let Some(i) = ime_popup.as_mut() {
+                i.hide();
+            }
+            if let Some(l) = launcher.as_mut() {
+                l.hide();
+            }
             if let Some(c) = clock_popup.as_mut() {
                 c.hide();
             }
@@ -1601,6 +2032,12 @@ fn execute_widget_action(
             }
         }
         WidgetAction::TriggerPixPinScreenshot => {
+            if let Some(i) = ime_popup.as_mut() {
+                i.hide();
+            }
+            if let Some(l) = launcher.as_mut() {
+                l.hide();
+            }
             if let Some(d) = tray_drawer.as_mut() {
                 d.hide();
             }
@@ -1614,8 +2051,29 @@ fn execute_widget_action(
                 .and_then(|entry| process_exe_path(entry.owner_pid));
             trigger_pixpin_screenshot(exact_exe);
         }
-        WidgetAction::OpenInputMethodSwitcher => open_input_method_switcher(),
+        WidgetAction::OpenInputMethodSwitcher => {
+            if let Some(c) = clock_popup.as_mut() {
+                c.hide();
+            }
+            if let Some(d) = tray_drawer.as_mut() {
+                d.hide();
+            }
+            if let Some(l) = launcher.as_mut() {
+                l.hide();
+            }
+            if let Some(popup) = ime_popup.as_mut() {
+                popup.toggle(dock_hwnd, anchor_screen.0, anchor_screen.1, monitor, dark);
+            } else {
+                open_input_method_switcher();
+            }
+        }
         WidgetAction::OpenNotificationCenter => {
+            if let Some(i) = ime_popup.as_mut() {
+                i.hide();
+            }
+            if let Some(l) = launcher.as_mut() {
+                l.hide();
+            }
             if let Some(d) = tray_drawer.as_mut() {
                 d.hide();
             }
@@ -1693,7 +2151,10 @@ fn hide_with_watchdog() -> (Option<Child>, Option<TaskbarGuard>) {
     let pinned = !taskbar::is_native_taskbar_autohide();
     let areas = taskbar::snapshot_work_areas();
     if let Some(child) = spawn_watchdog(pinned, &areas) {
-        (Some(child), Some(TaskbarGuard::hide_with_snapshot(pinned, areas)))
+        (
+            Some(child),
+            Some(TaskbarGuard::hide_with_snapshot(pinned, areas)),
+        )
     } else {
         warn!("dock-watchdog unavailable; keeping native Windows taskbar visible");
         (None, None)
@@ -1733,7 +2194,10 @@ fn spawn_watchdog(restore_pinned: bool, areas: &[taskbar::WorkArea]) -> Option<C
     }
     match cmd.spawn() {
         Ok(child) => {
-            info!(watchdog_pid = child.id(), restore_pinned, "spawned dock-watchdog");
+            info!(
+                watchdog_pid = child.id(),
+                restore_pinned, "spawned dock-watchdog"
+            );
             Some(child)
         }
         Err(err) => {

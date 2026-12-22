@@ -26,7 +26,7 @@ pub use ipc::{IpcMessage, PIPE_NAME};
 pub use physics::{
     BlockRect, DockLayoutFrame, ItemLayout, MagnificationEngine, Spring1D, WidgetLayout,
 };
-pub use search::{search_dock, SearchResult, SearchResultKind};
+pub use search::{search_dock, search_spotlight, IndexedEntry, SearchCategory, SearchIndex, SearchResult, SearchResultKind};
 pub use state::{
     ContextMenuAction, DockEvent, DockItem, DockState, DockVisibility, DragState,
     HoverPreviewState, WindowInfo,

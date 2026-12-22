@@ -5,10 +5,10 @@
 
 use crate::systray::TrayIconEntry;
 #[cfg(windows)]
-use crate::systray::{dispatch_tray_click, TrayClickKind};
+use crate::systray::{dispatch_tray_click, is_shared_system_host, process_exe_path, TrayClickKind};
 use crate::{MonitorRect, Win32Error};
 #[cfg(windows)]
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[cfg(windows)]
 pub(crate) fn monitor_scale(x: i32, y: i32) -> f32 {
@@ -635,7 +635,39 @@ impl TrayDrawerPopup {
                 st.logical = logical;
                 st.physical = (w, h);
                 st.anchor = Some((anchor_x, anchor_y, monitor));
+                let mut pid_counts: HashMap<u32, usize> = HashMap::new();
+                for entry in &icons {
+                    if entry.owner_pid != 0 {
+                        *pid_counts.entry(entry.owner_pid).or_default() += 1;
+                    }
+                }
+                let mut display_icons = Vec::with_capacity(icons.len());
+                for entry in &icons {
+                    let raw_dim = entry
+                        .icon
+                        .as_ref()
+                        .map(|b| b.width.max(b.height))
+                        .unwrap_or(0);
+                    let mut upgraded = None;
+                    if raw_dim <= 24
+                        && entry.owner_pid != 0
+                        && pid_counts.get(&entry.owner_pid) == Some(&1)
+                        && crate::window_matches_process(entry.hwnd, entry.owner_pid)
+                    {
+                        if let Some(exe) = process_exe_path(entry.owner_pid) {
+                            if !is_shared_system_host(&exe) {
+                                upgraded = st
+                                    .highres_cache
+                                    .entry(exe.to_ascii_lowercase())
+                                    .or_insert_with(|| crate::icons::extract_app_icon(&exe, 128))
+                                    .clone();
+                            }
+                        }
+                    }
+                    display_icons.push(upgraded.or_else(|| entry.icon.clone()));
+                }
                 st.icons = icons;
+                st.display_icons = display_icons;
                 st.dark = dark;
             }
 
@@ -722,7 +754,7 @@ const PAD: i32 = 10;
 #[cfg(any(windows, test))]
 const FOOTER_H: i32 = 24;
 #[cfg(windows)]
-const ICON_DRAW_SIZE: i32 = 24;
+const ICON_DRAW_SIZE: i32 = 26;
 
 #[cfg(any(windows, test))]
 fn drawer_dimensions(count: usize) -> (i32, i32) {
@@ -757,6 +789,8 @@ struct DrawerState {
     offset: usize,
     capacity: usize,
     icons: Vec<TrayIconEntry>,
+    display_icons: Vec<Option<dock_core::IconBitmap>>,
+    highres_cache: HashMap<String, Option<dock_core::IconBitmap>>,
     hovered: Option<usize>,
     dark: bool,
     tracking_leave: bool,
@@ -772,6 +806,13 @@ impl DrawerState {
     fn page(&self) -> &[TrayIconEntry] {
         &self.icons
             [self.offset.min(self.icons.len())..(self.offset + self.capacity).min(self.icons.len())]
+    }
+    fn page_display_icon(&self, page_idx: usize) -> Option<&dock_core::IconBitmap> {
+        let abs = self.offset.saturating_add(page_idx);
+        self.display_icons
+            .get(abs)
+            .and_then(|o| o.as_ref())
+            .or_else(|| self.icons.get(abs).and_then(|e| e.icon.as_ref()))
     }
     fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
         if x < 0 || y < 0 || x >= self.physical.0 || y >= self.physical.1 {
@@ -838,7 +879,7 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, 
     let icon_px = sc(ICON_DRAW_SIZE);
     let radius_px = sc(8);
 
-    for (idx, entry) in st.page().iter().enumerate() {
+    for (idx, _entry) in st.page().iter().enumerate() {
         let (cx, cy) = cell_origin(idx);
         let cx_px = ((cx as f32) * scale).round() as usize;
         let cy_px = ((cy as f32) * scale).round() as usize;
@@ -853,10 +894,17 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, 
             );
         }
 
-        if let Some(bmp) = &entry.icon {
-            let ix = cx_px + cell_px.saturating_sub(icon_px) / 2;
-            let iy = cy_px + cell_px.saturating_sub(icon_px) / 2;
-            blit_premul_scaled(buf, width, height, bmp, ix, iy, icon_px);
+        if let Some(bmp) = st.page_display_icon(idx) {
+            let src_dim = bmp.width.max(bmp.height) as usize;
+            let draw_dim = if src_dim > 0 && src_dim <= 20 && icon_px > src_dim {
+                let mult = (icon_px / src_dim).max(1);
+                (src_dim * mult).min(cell_px.saturating_sub(4)).max(src_dim)
+            } else {
+                icon_px
+            };
+            let ix = cx_px + cell_px.saturating_sub(draw_dim) / 2;
+            let iy = cy_px + cell_px.saturating_sub(draw_dim) / 2;
+            blit_premul_scaled(buf, width, height, bmp, ix, iy, draw_dim);
         }
     }
 }
@@ -966,7 +1014,10 @@ fn blit_premul_scaled(
 
     let scale_x = sw as f32 / target_dim as f32;
     let scale_y = sh as f32 / target_dim as f32;
-    let downsampling = scale_x > 1.25 || scale_y > 1.25;
+    let exact_copy = sw == target_dim && sh == target_dim;
+    let exact_int_upscale =
+        target_dim > sw && target_dim > sh && target_dim % sw == 0 && target_dim % sh == 0;
+    let area_downsampling = sw > target_dim || sh > target_dim;
 
     for py in 0..target_dim.min(dst_h - dy) {
         let ty = dy + py;
@@ -985,24 +1036,39 @@ fn blit_premul_scaled(
             }
             let fx_center = (px as f32 + 0.5) * scale_x - 0.5;
 
-            let [sb, sg, sr, sa] = if downsampling {
-                // 2x2 supersampled box average over bilinear taps for razor-sharp downscaling.
-                let ox = scale_x * 0.25;
-                let oy = scale_y * 0.25;
-                let s0 = sample_bilinear(fx_center - ox, fy_center - oy);
-                let s1 = sample_bilinear(fx_center + ox, fy_center - oy);
-                let s2 = sample_bilinear(fx_center - ox, fy_center + oy);
-                let s3 = sample_bilinear(fx_center + ox, fy_center + oy);
-                [
-                    (s0[0] + s1[0] + s2[0] + s3[0] + 2) / 4,
-                    (s0[1] + s1[1] + s2[1] + s3[1] + 2) / 4,
-                    (s0[2] + s1[2] + s2[2] + s3[2] + 2) / 4,
-                    (s0[3] + s1[3] + s2[3] + s3[3] + 2) / 4,
-                ]
+            let [sb, sg, sr, sa] = if exact_copy || exact_int_upscale {
+                let sx = (px * sw / target_dim).min(sw - 1);
+                let sy = (py * sh / target_dim).min(sh - 1);
+                let off = (sy * sw + sx) * 4;
+                std::array::from_fn(|c| src_px[off + c] as u32)
+            } else if area_downsampling {
+                // Integrate the overlap of every source pixel with the destination footprint.
+                let sy0 = py as f32 * scale_y;
+                let sy1 = (py as f32 + 1.) * scale_y;
+                let sx0 = px as f32 * scale_x;
+                let sx1 = (px as f32 + 1.) * scale_x;
+                let mut acc = [0f32; 4];
+                let mut wsum = 0.;
+                for sy in (sy0.floor() as usize).min(sh - 1)..(sy1.ceil() as usize).min(sh) {
+                    let wy = ((sy as f32 + 1.).min(sy1) - (sy as f32).max(sy0)).max(0.);
+                    for sx in (sx0.floor() as usize).min(sw - 1)..(sx1.ceil() as usize).min(sw) {
+                        let wx = ((sx as f32 + 1.).min(sx1) - (sx as f32).max(sx0)).max(0.);
+                        let w = wx * wy;
+                        let off = (sy * sw + sx) * 4;
+                        for c in 0..4 {
+                            acc[c] += src_px[off + c] as f32 * w;
+                        }
+                        wsum += w;
+                    }
+                }
+                if wsum > 0. {
+                    acc.map(|v| (v / wsum).round().clamp(0., 255.) as u32)
+                } else {
+                    [0; 4]
+                }
             } else {
                 sample_bilinear(fx_center, fy_center)
             };
-
             let inv_a = 255 - sa;
             dst[doff] = (sb + (dst[doff] as u32 * inv_a) / 255).min(255) as u8;
             dst[doff + 1] = (sg + (dst[doff + 1] as u32 * inv_a) / 255).min(255) as u8;

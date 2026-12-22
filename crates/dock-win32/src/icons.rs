@@ -177,6 +177,42 @@ fn resolve_executable_wide(executable_path: &str) -> Vec<u16> {
     }
 }
 
+/// Extract at the true native bitmap resolution before filtering.
+#[cfg(windows)]
+pub(crate) unsafe fn hicon_to_bitmap_native(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<IconBitmap> {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    let mut info = ICONINFO::default();
+    let mut native_dim = 16;
+    if GetIconInfo(hicon, &mut info).is_ok() {
+        let color = !info.hbmColor.is_invalid();
+        let src = if color { info.hbmColor } else { info.hbmMask };
+        let mut bm = BITMAP::default();
+        if !src.is_invalid()
+            && GetObjectW(
+                HGDIOBJ(src.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            ) > 0
+            && bm.bmWidth > 0
+        {
+            native_dim = if color {
+                bm.bmWidth.max(bm.bmHeight.abs())
+            } else {
+                bm.bmWidth
+            };
+        }
+        for h in [info.hbmColor, info.hbmMask] {
+            if !h.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(h.0));
+            }
+        }
+    }
+    hicon_to_bitmap(hicon, native_dim.clamp(16, 128))
+}
+
 /// Converts a Win32 `HICON` into a premultiplied `IconBitmap` of `size x size`.
 #[cfg(windows)]
 pub(crate) unsafe fn hicon_to_bitmap(
@@ -387,4 +423,3 @@ pub fn extract_app_icon(executable_path: &str, size: i32) -> Option<IconBitmap> 
         None
     }
 }
-

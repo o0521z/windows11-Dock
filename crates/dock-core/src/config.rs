@@ -131,10 +131,10 @@ impl Default for MagnificationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_scale: 1.55,
-            sigma: 88.0,
-            spring_stiffness: 280.0,
-            spring_damping: 26.0,
+            max_scale: 1.18,
+            sigma: 68.0,
+            spring_stiffness: 340.0,
+            spring_damping: 40.0,
         }
     }
 }
@@ -194,7 +194,7 @@ pub struct DockConfig {
 }
 
 impl DockConfig {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+    pub const CURRENT_SCHEMA_VERSION: u32= 6;
 }
 
 impl Default for DockConfig {
@@ -245,6 +245,21 @@ impl DockConfig {
             if prev_version < 5 && cfg.widgets.right == ["tray"] {
                 cfg.widgets.right =
                     vec!["tray".into(), "pixpin".into(), "ime".into(), "clock".into()];
+            }
+            if prev_version < 6 {
+                // Migrate legacy bouncy factory defaults while preserving custom values.
+                let m = &cfg.magnification;
+                if (m.max_scale - 1.55).abs() < 0.01
+                    && (m.sigma - 88.0).abs() < 0.5
+                    && (m.spring_stiffness - 280.0).abs() < 0.5
+                    && (m.spring_damping - 26.0).abs() < 0.5
+                {
+                    let enabled = m.enabled;
+                    cfg.magnification = MagnificationConfig {
+                        enabled,
+                        ..MagnificationConfig::default()
+                    };
+                }
             }
             let _ = cfg.save_to_path(path);
         }
@@ -305,7 +320,7 @@ mod tests {
         assert_eq!(cfg.widgets.right, ["tray", "pixpin", "ime", "clock"]);
         assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
         assert!(!cfg.dock.only_show_minimized);
-        assert!(fs::read_to_string(&path).unwrap().contains("schema_version = 5"));
+        assert!(fs::read_to_string(&path).unwrap().contains("schema_version= 6"));
         cfg.dock.reserve_work_area = true;
         cfg.save_to_path(&path).unwrap();
         assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);

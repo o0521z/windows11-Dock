@@ -344,10 +344,9 @@ impl SystemTrayHost {
                                     if let Some(pkt) = parse_shell_tray_data(slice) {
                                         let extracted =
                                             if (pkt.flags & NIF_ICON) != 0 && pkt.hicon_raw != 0 {
-                                                crate::icons::hicon_to_bitmap(
-                                                    HICON(pkt.hicon_raw as *mut c_void),
-                                                    64,
-                                                )
+                                                crate::icons::hicon_to_bitmap_native(HICON(
+                                                    pkt.hicon_raw as *mut c_void,
+                                                ))
                                             } else {
                                                 None
                                             };
@@ -618,6 +617,42 @@ fn callback_args(version: u32, uid: u32, event: u32, x: i32, y: i32) -> (usize, 
     } else {
         (uid as usize, event as isize)
     }
+}
+
+/// Preserve per-icon state for shared system hosts and runtimes.
+pub fn is_shared_system_host(exe_path: &str) -> bool {
+    let base = exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_path)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "explorer.exe"
+            | "sihost.exe"
+            | "rundll32.exe"
+            | "dllhost.exe"
+            | "svchost.exe"
+            | "taskhostw.exe"
+            | "applicationframehost.exe"
+            | "shellexperiencehost.exe"
+            | "securityhealthsystray.exe"
+            | "systemsettings.exe"
+            | "conhost.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "node.exe"
+            | "electron.exe"
+            | "wslhost.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "msiexec.exe"
+    )
 }
 
 /// Resolves the full executable path of a running process ID (e.g. to invoke `PixPin.exe`

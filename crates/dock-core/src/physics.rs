@@ -126,13 +126,19 @@ impl MagnificationEngine {
     /// Triggers a launch bounce impulse on an icon (like macOS Dock).
     pub fn trigger_bounce(&mut self, index: usize) {
         if let Some(bounce) = self.bounces.get_mut(index) {
-            bounce.velocity = -420.0;
+            bounce.velocity = -72.0;
         }
     }
 
     /// Sets vertical hide progress (`0.0` = fully visible, `1.0` = fully hidden off-edge).
     pub fn set_hidden_progress(&mut self, hidden: bool) {
         self.visibility_slide.set_target(if hidden { 1.0 } else { 0.0 });
+    }
+
+    /// Returns true while any app icon is magnified above resting scale or bouncing.
+    pub fn has_active_icon_motion(&self) -> bool {
+        self.scales.iter().any(|s| (s.value - 1.0).abs() > 0.004 || s.velocity.abs() > 0.01)
+            || self.bounces.iter().any(|b| b.value.abs() > 0.3 || b.velocity.abs() > 0.01)
     }
 
     pub fn step(
@@ -247,7 +253,7 @@ impl MagnificationEngine {
             }
         }
         for bounce in &mut self.bounces {
-            if bounce.step(dt, 220.0, 14.0) {
+            if bounce.step(dt, 320.0, 36.0) {
                 is_animating = true;
             }
         }

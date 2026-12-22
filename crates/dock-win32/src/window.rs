@@ -10,12 +10,28 @@ use std::sync::{Arc, Mutex};
 /// High-level UI events emitted by the native Win32 window procedure.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowUiEvent {
-    PointerMoved { x: f32, y: f32 },
+    PointerMoved {
+        x: f32,
+        y: f32,
+    },
     PointerLeft,
-    LeftDown { x: f32, y: f32 },
-    LeftUp { x: f32, y: f32 },
-    MiddleClick { x: f32, y: f32 },
-    MouseWheel { x: f32, y: f32, delta: i32 },
+    LeftDown {
+        x: f32,
+        y: f32,
+    },
+    LeftUp {
+        x: f32,
+        y: f32,
+    },
+    MiddleClick {
+        x: f32,
+        y: f32,
+    },
+    MouseWheel {
+        x: f32,
+        y: f32,
+        delta: i32,
+    },
     RightClick {
         x: f32,
         y: f32,
@@ -44,23 +60,54 @@ impl HitBounds {
     }
 }
 
-fn compact_rect(m: MonitorRect, width: i32, height: i32) -> Option<(i32,i32,i32,i32)> {
-    if m.width <= 0 || m.height <= 0 { return None; }
+fn compact_rect(
+    m: MonitorRect,
+    width: i32,
+    height: i32,
+    bottom_offset: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if m.width <= 0 || m.height <= 0 {
+        return None;
+    }
     let w = width.max(120).min(m.width);
-    let h = height.max(40).min(m.height);
+    let h = height.max(16).min(m.height);
     m.left.checked_add(m.width)?;
-    let x = m.left.checked_add((m.width-w)/2)?;
-    let y = m.top.checked_add(m.height)?.checked_sub(h)?;
-    Some((x,y,w,h))
+    let x = m.left.checked_add((m.width - w) / 2)?;
+    let y = m
+        .top
+        .checked_add(m.height)?
+        .checked_sub(h)?
+        .checked_sub(bottom_offset.clamp(0, m.height - h))?;
+    Some((x, y, w, h))
 }
 
 #[test]
 fn compact_rect_centers_and_clamps() {
-    let m = MonitorRect {left:-1920,top:-1080,width:1920,height:1080};
-    assert_eq!(compact_rect(m,450,110),Some((-1185,-110,450,110)));
-    assert_eq!(compact_rect(m,196,56),Some((-1058,-56,196,56)));
-    assert_eq!(compact_rect(MonitorRect{width:90,height:30,..m},196,56),Some((-1920,-1080,90,30)));
-    assert_eq!(compact_rect(MonitorRect{top:i32::MAX,..m},196,56),None);
+    let m = MonitorRect {
+        left: -1920,
+        top: -1080,
+        width: 1920,
+        height: 1080,
+    };
+    assert_eq!(compact_rect(m, 450, 64, 8), Some((-1185, -72, 450, 64)));
+    assert_eq!(compact_rect(m, 168, 24, 0), Some((-1044, -24, 168, 24)));
+    assert_eq!(
+        compact_rect(
+            MonitorRect {
+                width: 90,
+                height: 30,
+                ..m
+            },
+            196,
+            56,
+            0
+        ),
+        Some((-1920, -1080, 90, 30))
+    );
+    assert_eq!(
+        compact_rect(MonitorRect { top: i32::MAX, ..m }, 196, 56, 0),
+        None
+    );
 }
 
 /// Handle to the native dock host window and its safe event stream.
@@ -70,6 +117,7 @@ pub struct DockWindowHandle {
     pub origin_y: i32,
     pub width: i32,
     pub height: i32,
+    bottom_offset: i32,
     monitor: MonitorRect,
     hit_bounds: Arc<Mutex<HitBounds>>,
     events: Receiver<WindowUiEvent>,
@@ -100,14 +148,22 @@ impl DockWindowHandle {
     /// Tightly fits the dock host window around `(desired_width, desired_height)` centered at the
     /// bottom of the active monitor so screenshot tools (e.g. PixPin) never see a full-screen-wide
     /// invisible window box across the bottom of the desktop.
-    pub fn sync_compact_bounds(&mut self, desired_width: i32, desired_height: i32) -> bool {
-        let Some((new_x,new_y,new_w,new_h))=compact_rect(self.monitor,desired_width,desired_height) else {
+    pub fn sync_compact_bounds(
+        &mut self,
+        desired_width: i32,
+        desired_height: i32,
+        bottom_offset: i32,
+    ) -> bool {
+        let Some((new_x, new_y, new_w, new_h)) =
+            compact_rect(self.monitor, desired_width, desired_height, bottom_offset)
+        else {
             return false;
         };
         if new_x == self.origin_x
             && new_y == self.origin_y
             && new_w == self.width
             && new_h == self.height
+            && bottom_offset == self.bottom_offset
         {
             return false;
         }
@@ -139,6 +195,7 @@ impl DockWindowHandle {
         self.origin_y = new_y;
         self.width = new_w;
         self.height = new_h;
+        self.bottom_offset = bottom_offset;
         true
     }
 
@@ -150,7 +207,9 @@ impl DockWindowHandle {
         if monitor == self.monitor {
             return false;
         }
-        let Some((new_x,new_y,new_w,new_h))=compact_rect(monitor,self.width,self.height) else {
+        let Some((new_x, new_y, new_w, new_h)) =
+            compact_rect(monitor, self.width, self.height, self.bottom_offset)
+        else {
             return false;
         };
 
@@ -259,7 +318,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
     let (tx, rx) = mpsc::channel();
     let hit_bounds = Arc::new(Mutex::new(HitBounds::default()));
     let monitor = primary_monitor_rect();
-    let (origin_x, origin_y, width, surface_height) = compact_rect(monitor,450,surface_height)
+    let (origin_x, origin_y, width, surface_height) = compact_rect(monitor, 450, surface_height)
         .ok_or_else(|| Win32Error::Api("invalid primary monitor bounds".into()))?;
 
     #[cfg(windows)]
@@ -276,8 +335,8 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Controls::WM_MOUSELEAVE;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
-            TRACKMOUSEEVENT, VK_SPACE,
+            RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+            TME_LEAVE, TRACKMOUSEEVENT, VK_SPACE,
         };
         use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -537,6 +596,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             origin_y,
             width,
             height: surface_height,
+            bottom_offset: 0,
             monitor,
             hit_bounds,
             events: rx,
@@ -552,6 +612,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             origin_y,
             width,
             height: surface_height,
+            bottom_offset: 0,
             monitor,
             hit_bounds,
             events: rx,
