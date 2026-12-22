@@ -64,6 +64,58 @@ pub struct MonitorRect {
     pub height: i32,
 }
 
+/// Prepares a non-empty, NUL-terminated UTF-16 buffer for Win32 `DrawTextW`.
+///
+/// Returns `None` for empty or all-NUL strings so callers never pass an empty Rust
+/// `Vec<u16>` dangling pointer (`NonNull::<u16>::dangling() == 0x2`) into `user32!DrawTextW`,
+/// which otherwise crashes with `0xC0000005` reading `[0x2]` (notably under `DT_END_ELLIPSIS`).
+#[cfg(any(windows, test))]
+pub(crate) fn prepare_draw_text_utf16(text: &str) -> Option<(Vec<u16>, usize)> {
+    let mut buf: Vec<u16> = text.encode_utf16().filter(|&u| u != 0).collect();
+    if buf.is_empty() {
+        return None;
+    }
+    let len = buf.len().min((i32::MAX as usize) - 1);
+    buf.truncate(len);
+    buf.push(0);
+    Some((buf, len))
+}
+
+/// Safely invokes Win32 `DrawTextW`, guarding against invalid HDCs, inverted/empty rectangles,
+/// empty strings (dangling `0x2` UTF-16 pointer), and embedded NULs.
+#[cfg(windows)]
+pub(crate) unsafe fn draw_text_safe(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    text: &str,
+    rect: &mut windows::Win32::Foundation::RECT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) -> i32 {
+    if hdc.is_invalid() || rect.right <= rect.left || rect.bottom <= rect.top {
+        return 0;
+    }
+    let Some((mut buf, len)) = prepare_draw_text_utf16(text) else {
+        return 0;
+    };
+    windows::Win32::Graphics::Gdi::DrawTextW(hdc, &mut buf[..len], rect, flags)
+}
+
+#[cfg(test)]
+mod draw_text_tests {
+    use super::prepare_draw_text_utf16;
+
+    #[test]
+    fn empty_and_nul_only_strings_never_produce_dangling_drawtext_slice() {
+        assert_eq!(prepare_draw_text_utf16(""), None);
+        assert_eq!(prepare_draw_text_utf16("\0\0"), None);
+
+        let (buf, len) = prepare_draw_text_utf16("聚焦\0搜索").expect("non-empty text");
+        assert_eq!(len, 4);
+        assert_eq!(buf.len(), 5);
+        assert_eq!(buf[len], 0);
+        assert_ne!(buf.as_ptr() as usize, 2);
+    }
+}
+
 /// Enables Per-Monitor V2 DPI awareness and initializes STA COM for Shell icon extraction.
 pub fn init_platform() {
     #[cfg(windows)]

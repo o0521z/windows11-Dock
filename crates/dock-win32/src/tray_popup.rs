@@ -77,7 +77,7 @@ impl TrayDrawerPopup {
             };
             use windows::Win32::Graphics::Gdi::{
                 BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-                DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
+                DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkMode,
                 SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
                 DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
                 DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
@@ -311,17 +311,15 @@ impl TrayDrawerPopup {
                                         SetTextColor(mem_dc, text_color);
 
                                         if st.icons.is_empty() {
-                                            let mut msg_u16: Vec<u16> =
-                                                "暂无隐藏托盘应用".encode_utf16().collect();
                                             let mut text_rc = RECT {
                                                 left: sc(10),
                                                 top: sc(10),
                                                 right: pw - sc(10),
                                                 bottom: ph - sc(10),
                                             };
-                                            let _ = DrawTextW(
+                                            let _ = crate::draw_text_safe(
                                                 mem_dc,
-                                                &mut msg_u16,
+                                                "暂无隐藏托盘应用",
                                                 &mut text_rc,
                                                 DT_CENTER
                                                     | windows::Win32::Graphics::Gdi::DT_NOPREFIX
@@ -338,19 +336,20 @@ impl TrayDrawerPopup {
                                                         .next()
                                                         .unwrap_or('•')
                                                         .to_string();
-                                                    let mut u16s: Vec<u16> =
-                                                        ch.encode_utf16().collect();
                                                     let mut cell_rc = RECT {
                                                         left: sc(cx),
                                                         top: sc(cy),
                                                         right: sc(cx + CELL_SIZE),
                                                         bottom: sc(cy + CELL_SIZE),
                                                     };
-                                                    let _ = DrawTextW(
+                                                    let _ = crate::draw_text_safe(
                                                         mem_dc,
-                                                        &mut u16s,
+                                                        &ch,
                                                         &mut cell_rc,
-                                                        DT_CENTER | windows::Win32::Graphics::Gdi::DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
+                                                        DT_CENTER
+                                                            | windows::Win32::Graphics::Gdi::DT_NOPREFIX
+                                                            | DT_VCENTER
+                                                            | DT_SINGLELINE,
                                                     );
                                                 }
                                             }
@@ -369,17 +368,15 @@ impl TrayDrawerPopup {
                                                 } else {
                                                     "左键打开 · 右键菜单"
                                                 });
-                                            let mut footer_u16: Vec<u16> =
-                                                footer.encode_utf16().collect();
                                             let mut footer_rc = RECT {
                                                 left: sc(10),
                                                 top: ph - sc(FOOTER_H),
                                                 right: pw - sc(10),
                                                 bottom: ph - sc(4),
                                             };
-                                            let _ = DrawTextW(
+                                            let _ = crate::draw_text_safe(
                                                 mem_dc,
-                                                &mut footer_u16,
+                                                footer,
                                                 &mut footer_rc,
                                                 DT_CENTER
                                                     | windows::Win32::Graphics::Gdi::DT_NOPREFIX

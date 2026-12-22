@@ -134,9 +134,8 @@ impl DockTooltipPopup {
                                             );
                                             let old_f = SelectObject(dc, HGDIOBJ(f.0));
                                             SetTextColor(dc, color);
-                                            let mut u16s: Vec<u16> = text.encode_utf16().collect();
                                             let mut mr = r;
-                                            let _ = DrawTextW(dc, &mut u16s, &mut mr, flags);
+                                            let _ = crate::draw_text_safe(dc, text, &mut mr, flags);
                                             let _ = SelectObject(dc, old_f);
                                             let _ = DeleteObject(HGDIOBJ(f.0));
                                         };
@@ -175,17 +174,19 @@ impl DockTooltipPopup {
                                         } else {
                                             COLORREF(0x001A1D24)
                                         };
-                                        text(
-                                            &st.text,
-                                            6,
-                                            0,
-                                            (pw as f32 / scale) as i32 - 6,
-                                            26,
-                                            12,
-                                            500,
-                                            fg,
-                                            DT_CENTER,
-                                        );
+                                        if !st.text.is_empty() {
+                                            text(
+                                                &st.text,
+                                                6,
+                                                0,
+                                                (pw as f32 / scale) as i32 - 6,
+                                                26,
+                                                12,
+                                                500,
+                                                fg,
+                                                DT_CENTER,
+                                            );
+                                        }
                                         if st.acrylic
                                             && windows::Win32::Graphics::Gdi::GdiFlush().as_bool()
                                         {
