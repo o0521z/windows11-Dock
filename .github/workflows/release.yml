@@ -46,6 +46,15 @@ jobs:
       - name: Build Release Binaries (dock-app + dock-watchdog)
         run: cargo build --release --bin dock-app --bin dock-watchdog
 
+      - name: Archive matching MSVC symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows11-dock-${{ steps.ver.outputs.version }}-symbols-x64
+          if-no-files-found: error
+          path: |
+            target/release/dock*app.pdb
+            target/release/dock*watchdog.pdb
+
       - name: Package Windows 11 Portable Zip
         shell: pwsh
         run: |

@@ -333,6 +333,27 @@ impl DockRenderer for DCompRenderer {
 
         unsafe {
             let ctx = &self.d2d_context;
+            let draw_text = |text: &[u16],
+                             format: &IDWriteTextFormat,
+                             rect: &D2D_RECT_F,
+                             brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush| {
+                if text.is_empty()
+                    || u32::try_from(text.len()).is_err()
+                    || ![rect.left, rect.top, rect.right, rect.bottom].into_iter().all(f32::is_finite)
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                {
+                    return;
+                }
+                ctx.DrawText(
+                    text,
+                    format,
+                    rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            };
             let bg_brush = ctx
                 .CreateSolidColorBrush(&rgba(colors.bg_rgba), None)
                 .map_err(|e| RenderError::Present(format!("bg brush: {e}")))?;
@@ -473,14 +494,7 @@ impl DockRenderer for DCompRenderer {
                     ctx.FillRoundedRectangle(&tip_pill, &tooltip_bg_brush);
                     ctx.DrawRoundedRectangle(&tip_pill, &border_brush, 0.8, None);
                     let utf16: Vec<u16> = tip_label.encode_utf16().collect();
-                    ctx.DrawText(
-                        &utf16,
-                        &self.tooltip_text_format,
-                        &tip_rect,
-                        &text_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    draw_text(&utf16, &self.tooltip_text_format, &tip_rect, &text_brush);
                 }
 
                 ctx.EndDraw(None, None)
@@ -609,14 +623,7 @@ impl DockRenderer for DCompRenderer {
                         if let Some(ch) = item.name.chars().next() {
                             let mono: Vec<u16> =
                                 ch.to_uppercase().to_string().encode_utf16().collect();
-                            ctx.DrawText(
-                                &mono,
-                                &self.widget_primary_fmt,
-                                &dest,
-                                &text_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
+                            draw_text(&mono, &self.widget_primary_fmt, &dest, &text_brush);
                         }
                     }
                 }
@@ -650,14 +657,7 @@ impl DockRenderer for DCompRenderer {
                         };
                         ctx.FillRoundedRectangle(&badge_pill, &badge_bg_brush);
                         let utf16: Vec<u16> = badge_label.encode_utf16().collect();
-                        ctx.DrawText(
-                            &utf16,
-                            &self.widget_secondary_fmt,
-                            &badge_rect,
-                            &badge_text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
+                        draw_text(&utf16, &self.widget_secondary_fmt, &badge_rect, &badge_text_brush);
                     }
                 }
 
@@ -787,16 +787,7 @@ impl DockRenderer for DCompRenderer {
                         bottom: pill_top + pill_h,
                     };
                     let utf16: Vec<u16> = w.model.primary_text.encode_utf16().collect();
-                    if !utf16.is_empty() && text_rect.right > text_rect.left && text_rect.bottom > text_rect.top {
-                        ctx.DrawText(
-                            &utf16,
-                            &self.widget_primary_fmt,
-                            &text_rect,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+                    draw_text(&utf16, &self.widget_primary_fmt, &text_rect, &text_brush);
                     continue;
                 }
 
@@ -837,14 +828,7 @@ impl DockRenderer for DCompRenderer {
                         bottom: cy + half,
                     };
                     let utf16: Vec<u16> = "P".encode_utf16().collect();
-                    ctx.DrawText(
-                        &utf16,
-                        &self.widget_primary_fmt,
-                        &p_rect,
-                        &text_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    draw_text(&utf16, &self.widget_primary_fmt, &p_rect, &text_brush);
                     continue;
                 }
 
@@ -863,26 +847,8 @@ impl DockRenderer for DCompRenderer {
                     };
                     let primary_u16: Vec<u16> = w.model.primary_text.encode_utf16().collect();
                     let sub_u16: Vec<u16> = sub.encode_utf16().collect();
-                    if !primary_u16.is_empty() {
-                        ctx.DrawText(
-                            &primary_u16,
-                            &self.widget_primary_fmt,
-                            &top_rect,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                    if !sub_u16.is_empty() {
-                        ctx.DrawText(
-                            &sub_u16,
-                            &self.widget_secondary_fmt,
-                            &bot_rect,
-                            &muted_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+                    draw_text(&primary_u16, &self.widget_primary_fmt, &top_rect, &text_brush);
+                    draw_text(&sub_u16, &self.widget_secondary_fmt, &bot_rect, &muted_brush);
                 } else {
                     let rect = D2D_RECT_F {
                         left: w.left,
@@ -891,16 +857,7 @@ impl DockRenderer for DCompRenderer {
                         bottom: w.top + w.height,
                     };
                     let utf16: Vec<u16> = w.model.primary_text.encode_utf16().collect();
-                    if !utf16.is_empty() {
-                        ctx.DrawText(
-                            &utf16,
-                            &self.widget_primary_fmt,
-                            &rect,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+                    draw_text(&utf16, &self.widget_primary_fmt, &rect, &text_brush);
                 }
             }
 
@@ -954,16 +911,7 @@ impl DockRenderer for DCompRenderer {
                     ctx.FillRoundedRectangle(&tip_pill, &tooltip_bg_brush);
                     ctx.DrawRoundedRectangle(&tip_pill, &border_brush, 0.8, None);
                     let utf16: Vec<u16> = label.encode_utf16().collect();
-                    if !utf16.is_empty() {
-                        ctx.DrawText(
-                            &utf16,
-                            &self.tooltip_text_format,
-                            &tip_rect,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+                    draw_text(&utf16, &self.tooltip_text_format, &tip_rect, &text_brush);
                 }
             }
 

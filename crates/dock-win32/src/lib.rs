@@ -71,12 +71,16 @@ pub struct MonitorRect {
 /// which otherwise crashes with `0xC0000005` reading `[0x2]` (notably under `DT_END_ELLIPSIS`).
 #[cfg(any(windows, test))]
 pub(crate) fn prepare_draw_text_utf16(text: &str) -> Option<(Vec<u16>, usize)> {
-    let mut buf: Vec<u16> = text.encode_utf16().filter(|&u| u != 0).collect();
-    if buf.is_empty() {
+    let mut buf: Vec<u16> = text
+        .encode_utf16()
+        .filter(|&u| u != 0)
+        .take(i32::MAX as usize)
+        .collect();
+    // Reject oversized input rather than splitting a UTF-16 surrogate pair.
+    if buf.is_empty() || buf.len() >= i32::MAX as usize {
         return None;
     }
-    let len = buf.len().min((i32::MAX as usize) - 1);
-    buf.truncate(len);
+    let len = buf.len();
     buf.push(0);
     Some((buf, len))
 }
@@ -90,6 +94,11 @@ pub(crate) unsafe fn draw_text_safe(
     rect: &mut windows::Win32::Foundation::RECT,
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) -> i32 {
+    // DT_MODIFYSTRING may append four characters beyond the counted slice.
+    // This drawing-only API never accepts a writable output request.
+    if flags.contains(windows::Win32::Graphics::Gdi::DT_MODIFYSTRING) {
+        return 0;
+    }
     if hdc.is_invalid() || rect.right <= rect.left || rect.bottom <= rect.top {
         return 0;
     }
@@ -113,6 +122,45 @@ mod draw_text_tests {
         assert_eq!(buf.len(), 5);
         assert_eq!(buf[len], 0);
         assert_ne!(buf.as_ptr() as usize, 2);
+    }
+
+    #[test]
+    fn counts_surrogate_pairs_and_excludes_the_terminator() {
+        let (buf, len) = prepare_draw_text_utf16("\0🔍\0中\0").unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(String::from_utf16(&buf[..len]).unwrap(), "🔍中");
+        assert_eq!(&buf[len..], &[0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn draw_text_handles_startup_tooltip_and_rejects_writeback() {
+        use super::draw_text_safe;
+        use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
+        let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        assert_eq!(flags.0, 0x8825);
+        let mut rect = RECT {
+            left: 6,
+            top: 0,
+            right: 90,
+            bottom: 26,
+        };
+        unsafe {
+            assert_eq!(draw_text_safe(HDC::default(), "Dock", &mut rect, flags), 0);
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            for text in ["", "\0", "\0\0"] {
+                assert_eq!(draw_text_safe(dc, text, &mut rect, flags), 0);
+            }
+            assert_eq!(
+                draw_text_safe(dc, "Dock", &mut rect, flags | DT_MODIFYSTRING),
+                0
+            );
+            assert!(draw_text_safe(dc, "Do\0ck", &mut rect, flags | DT_CALCRECT) > 0);
+            rect.bottom = rect.top;
+            assert_eq!(draw_text_safe(dc, "Dock", &mut rect, flags), 0);
+            let _ = DeleteDC(dc);
+        }
     }
 }
 
