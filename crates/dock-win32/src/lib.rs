@@ -238,6 +238,138 @@ pub fn install_crash_handler(log_path: std::path::PathBuf) {
     }
 }
 
+#[cfg(windows)]
+fn is_process_foreground(target_hwnd: windows::Win32::Foundation::HWND, target_pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == target_hwnd {
+            return true;
+        }
+        if !fg.0.is_null() && target_pid != 0 {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == target_pid {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Reliably restores and activates a top-level application window even when called from
+/// a `WS_EX_NOACTIVATE` Dock window subject to Windows Foreground Lock.
+#[cfg(windows)]
+fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetLastActivePopup,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, ShowWindowAsync, SwitchToThisWindow, SW_RESTORE,
+    };
+
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+
+        let mut target_pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+
+        let popup = GetLastActivePopup(hwnd);
+        let target = if !popup.0.is_null() && popup != hwnd && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            hwnd
+        };
+
+        // 1. Direct activation (fast path).
+        let _ = SetForegroundWindow(target);
+        if is_process_foreground(target, target_pid) {
+            return true;
+        }
+
+        // 2. Official taskbar / Alt-Tab window switch API (handles WS_EX_NOACTIVATE callers).
+        SwitchToThisWindow(target, true);
+        if is_process_foreground(target, target_pid) {
+            return true;
+        }
+
+        // 3. Temporarily bridge input queues with current foreground and target threads.
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached_fg = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        if is_process_foreground(target, target_pid) {
+            return true;
+        }
+
+        // 4. Harmless unassigned virtual key (0xFF) refreshes foreground permission without
+        // triggering any application menu bar (unlike VK_MENU).
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFF),
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFF),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if !is_process_foreground(target, target_pid) {
+            SwitchToThisWindow(target, true);
+        }
+        is_process_foreground(target, target_pid)
+    }
+}
+
 /// Launches an application executable or activates its existing window.
 pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Result<(), Win32Error> {
     #[cfg(windows)]
@@ -247,19 +379,14 @@ pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Resul
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
         if let Some(raw) = existing_hwnd {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
-            unsafe {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
+            if activate_window_reliably(hwnd) {
+                return Ok(());
             }
-            return Ok(());
+            return Err(Win32Error::Api("foreground activation denied".into()));
         }
 
         let wide: Vec<u16> = OsStr::new(executable)
@@ -332,15 +459,14 @@ fn foreground_wins_over_first_window_and_minimized_windows_restore() {
 /// Dock icon click behavior:
 /// - If any window of this app is currently the active foreground window (including maximized/fullscreen),
 ///   clicking its Dock icon minimizes it cleanly (`SW_MINIMIZE`).
-/// - Otherwise restores (if minimized) and activates its window.
+/// - Otherwise restores (if minimized) and activates its window reliably.
 /// - If no window is open, launches `executable`.
 pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<(), Win32Error> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-            SW_MINIMIZE, SW_RESTORE,
+            GetForegroundWindow, IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE,
         };
 
         if window_hwnds.is_empty() {
@@ -364,13 +490,8 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
             let hwnd = HWND(raw as *mut _);
             if minimize {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            } else {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                if !SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() != hwnd {
-                    return Err(Win32Error::Api("foreground activation denied".into()));
-                }
+            } else if !activate_window_reliably(hwnd) {
+                return Err(Win32Error::Api("foreground activation denied".into()));
             }
         }
         Ok(())

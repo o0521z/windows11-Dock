@@ -960,7 +960,27 @@ fn run_event_loop(
                                     needs_redraw = true;
                                 }
                                 if let Err(err) = toggle_or_launch_app(&item.executable, &hwnds) {
-                                    warn!(app = %item.name, %err, "toggle/launch failed");
+                                    let pids: Vec<u32> = item
+                                        .windows
+                                        .iter()
+                                        .map(|w| w.process_id)
+                                        .filter(|&pid| pid != 0)
+                                        .collect();
+                                    let woken_via_tray = tray_host
+                                        .as_ref()
+                                        .and_then(|h| h.find_for_app(&pids, &item.executable))
+                                        .is_some_and(|entry| {
+                                            let (sx, sy) = window.client_to_screen(x, y);
+                                            dock_win32::dispatch_tray_click(
+                                                &entry,
+                                                dock_win32::TrayClickKind::LeftClick,
+                                                sx,
+                                                sy,
+                                            )
+                                        });
+                                    if !woken_via_tray {
+                                        warn!(app = %item.name, %err, "toggle/launch failed");
+                                    }
                                 }
                                 let due = Instant::now() + Duration::from_millis(120);
                                 pending_window_resync =

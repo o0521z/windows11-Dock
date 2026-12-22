@@ -567,6 +567,32 @@ impl SystemTrayHost {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&q))
         })
     }
+
+    /// Looks up an active tray icon belonging to one of `pids` or matching `executable`.
+    /// Used as a reliable wake fallback when clicking a Dock app icon whose window is
+    /// hidden-to-tray or refuses direct foreground activation.
+    pub fn find_for_app(&self, pids: &[u32], executable: &str) -> Option<TrayIconEntry> {
+        let icons = self.snapshot_icons();
+        if let Some(entry) = icons.iter().find(|e| {
+            e.callback_msg >= 0x400 && e.owner_pid != 0 && pids.contains(&e.owner_pid)
+        }) {
+            return Some(entry.clone());
+        }
+        if !executable.is_empty()
+            && !executable.starts_with("pid:")
+            && !is_shared_system_host(executable)
+        {
+            if let Some(entry) = icons.iter().find(|e| {
+                e.callback_msg >= 0x400
+                    && e.owner_pid != 0
+                    && process_exe_path(e.owner_pid)
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case(executable))
+            }) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
 }
 
 impl Drop for SystemTrayHost {

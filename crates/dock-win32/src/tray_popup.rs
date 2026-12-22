@@ -286,7 +286,7 @@ impl TrayDrawerPopup {
 
                                         // Crisp Per-Monitor DPI ClearType font.
                                         let font = CreateFontW(
-                                            -sc(13).max(12),
+                                            -sc(11).max(10),
                                             0,
                                             0,
                                             0,
@@ -312,10 +312,10 @@ impl TrayDrawerPopup {
 
                                         if st.icons.is_empty() {
                                             let mut text_rc = RECT {
-                                                left: sc(10),
-                                                top: sc(10),
-                                                right: pw - sc(10),
-                                                bottom: ph - sc(10),
+                                                left: sc(PAD),
+                                                top: sc(PAD),
+                                                right: pw - sc(PAD),
+                                                bottom: ph - sc(PAD),
                                             };
                                             let _ = crate::draw_text_safe(
                                                 mem_dc,
@@ -369,10 +369,10 @@ impl TrayDrawerPopup {
                                                     "左键打开 · 右键菜单"
                                                 });
                                             let mut footer_rc = RECT {
-                                                left: sc(10),
+                                                left: sc(PAD),
                                                 top: ph - sc(FOOTER_H),
-                                                right: pw - sc(10),
-                                                bottom: ph - sc(4),
+                                                right: pw - sc(PAD),
+                                                bottom: ph - sc(3),
                                             };
                                             let _ = crate::draw_text_safe(
                                                 mem_dc,
@@ -592,7 +592,9 @@ impl TrayDrawerPopup {
                 .saturating_sub(monitor.top)
                 .saturating_sub(22)
                 .clamp(1, 4096);
-            let rows = (((available as f32 / scale) as i32 - 40) / 46).clamp(1, 40) as usize;
+            let rows = (((available as f32 / scale) as i32 - (PAD * 2 + FOOTER_H))
+                / (CELL_SIZE + CELL_GAP))
+                .clamp(1, 40) as usize;
             let capacity = rows * COLS as usize;
             let logical = drawer_dimensions(icons.len().min(capacity));
             let scale = scale.min(fit_scale(
@@ -762,29 +764,29 @@ pub(crate) fn axis(start: i32, span: i32, anchor: i32, desired: i32, center: boo
 }
 
 #[cfg(any(windows, test))]
-const COLS: i32 = 5;
+const COLS: i32 = 6;
 #[cfg(any(windows, test))]
-const CELL_SIZE: i32 = 42;
+const CELL_SIZE: i32 = 32;
 #[cfg(any(windows, test))]
-const CELL_GAP: i32 = 4;
+const CELL_GAP: i32 = 2;
 #[cfg(any(windows, test))]
-const PAD: i32 = 10;
+const PAD: i32 = 6;
 #[cfg(any(windows, test))]
-const FOOTER_H: i32 = 24;
+const FOOTER_H: i32 = 20;
 #[cfg(windows)]
-const ICON_DRAW_SIZE: i32 = 26;
+const ICON_DRAW_SIZE: i32 = 18;
 
 #[cfg(any(windows, test))]
 fn drawer_dimensions(count: usize) -> (i32, i32) {
     if count == 0 {
-        return (180, 62);
+        return (150, 52);
     }
     let count = count.min(512);
     let cols = (count as i32).min(COLS).max(2);
     let rows = ((count as i32) + COLS - 1) / COLS;
     let w = PAD * 2 + cols * CELL_SIZE + (cols - 1) * CELL_GAP;
     let h = PAD * 2 + rows * CELL_SIZE + (rows - 1) * CELL_GAP + FOOTER_H;
-    (w.max(150), h)
+    (w.max(132), h)
 }
 
 #[cfg(any(windows, test))]
@@ -912,7 +914,7 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, 
     }
 
     let footer_px = sc(FOOTER_H);
-    let pad_px = sc(10);
+    let pad_px = sc(PAD);
     if !st.icons.is_empty() && height > footer_px + 2 {
         let div_y = height - footer_px;
         let div_px: [u8; 4] = if st.dark {
@@ -930,7 +932,7 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, 
 
     let cell_px = sc(CELL_SIZE);
     let icon_px = sc(ICON_DRAW_SIZE);
-    let radius_px = sc(8);
+    let radius_px = sc(6);
 
     for (idx, _entry) in st.page().iter().enumerate() {
         let (cx, cy) = cell_origin(idx);
@@ -1184,12 +1186,12 @@ mod tests {
 
     #[test]
     fn tray_drawer_grid_layout_scales_cleanly() {
-        assert_eq!(drawer_dimensions(0), (180, 62));
-        let (w5, h5) = drawer_dimensions(5);
-        let (w10, h10) = drawer_dimensions(10);
-        assert_eq!(w5, w10);
-        assert!(h10 > h5);
+        assert_eq!(drawer_dimensions(0), (150, 52));
+        let (w6, h6) = drawer_dimensions(6);
+        let (w12, h12) = drawer_dimensions(12);
+        assert_eq!(w6, w12);
+        assert!(h12 > h6);
         assert_eq!(cell_origin(0), (PAD, PAD));
-        assert_eq!(cell_origin(5), (PAD, PAD + CELL_SIZE + CELL_GAP));
+        assert_eq!(cell_origin(6), (PAD, PAD + CELL_SIZE + CELL_GAP));
     }
 }
