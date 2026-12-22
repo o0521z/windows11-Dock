@@ -746,6 +746,12 @@ fn run_event_loop(
                         pressed_icon = false;
                         pressed_widget = MagnificationEngine::hit_test_widget(&last_frame,x,y)
                             .map(|w| w.model.widget_id.clone());
+                        if pressed_widget.as_deref() != Some("clock") {
+                            if let Some(c) = clock_popup.as_mut() { c.hide(); }
+                        }
+                        if pressed_widget.as_deref() != Some("tray") {
+                            if let Some(d) = tray_drawer.as_mut() { d.hide(); }
+                        }
                         pressed_wake = state.is_wake_pill_mode()
                             && MagnificationEngine::hit_test_wake_pill(&last_frame,x,y);
                         if state.is_wake_pill_mode() {
@@ -1349,6 +1355,10 @@ fn run_event_loop(
                     needs_redraw = true;
                 }
 
+                if let Some(popup) = clock_popup.as_mut().filter(|p| p.is_visible()) {
+                    popup.refresh(unread_summaries(state));
+                }
+
                 let fullscreen = is_fullscreen_app_active();
                 if state.apply(DockEvent::FullscreenChanged(fullscreen)) {
                     physics.set_hidden_progress(state.is_hidden());
@@ -1468,7 +1478,9 @@ fn run_event_loop(
                     hovered_item: state.hovered_item,
                     hovered_widget: hovered_widget_idx,
                     dragged_item: state.drag.filter(|d| d.is_dragging).map(|d| d.item_index),
-                    show_tooltip: !preview_visible,
+                    show_tooltip: !preview_visible
+                        && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
+                        && !tray_drawer.as_ref().is_some_and(|d| d.is_visible()),
                     show_wake_pill: state.is_wake_pill_mode(),
                     wake_pill_hovered: state.wake_pill_hovered,
                 };
@@ -1520,6 +1532,36 @@ fn run_event_loop(
     }
 }
 
+#[cfg(any(windows, test))]
+fn unread_summaries(state: &DockState) -> Vec<dock_win32::clock_popup::NotificationSummary> {
+    state.items.iter().filter_map(|item| {
+        let count = item.unread_badge.filter(|&n| n > 0)?;
+        let win = item.windows.iter().find(|w| {
+            w.hwnd != 0 && w.process_id != 0 && dock_core::state::parse_unread_badge(&w.title).is_some()
+        })?;
+        Some(dock_win32::clock_popup::NotificationSummary {
+            app_name: item.name.clone(),
+            count,
+            hwnd: win.hwnd,
+            process_id: win.process_id,
+        })
+    }).take(2).collect()
+}
+
+#[test]
+fn unread_summary_targets_the_window_with_the_badge() {
+    let mut state = DockState::new(DockConfig::default());
+    let win = |hwnd, title: &str| dock_core::WindowInfo {
+        hwnd, process_id: 12, title: title.into(), executable_path: "chat.exe".into(),
+        is_foreground: false, is_minimized: false,
+    };
+    state.apply(DockEvent::WindowsSynced(vec![win(1, "Chat"), win(2, "(4) Chat")]));
+    let rows = unread_summaries(&state);
+    assert_eq!((rows[0].hwnd, rows[0].process_id, rows[0].count), (2, 12, 4));
+    state.apply(DockEvent::WindowsSynced(vec![win(1, "Chat")]));
+    assert!(unread_summaries(&state).is_empty());
+}
+
 #[cfg(windows)]
 fn execute_widget_action(
     action: dock_core::WidgetAction,
@@ -1531,7 +1573,6 @@ fn execute_widget_action(
     clock_popup: &mut Option<ClockCalendarPopup>,
 ) {
     use dock_core::WidgetAction;
-    use dock_win32::clock_popup::NotificationSummary;
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
         open_input_method_switcher, open_notification_center, open_start_menu, open_windows_search,
@@ -1569,6 +1610,7 @@ fn execute_widget_action(
             let exact_exe = tray_host
                 .as_ref()
                 .and_then(|host| host.find_by_name("pixpin"))
+                .filter(|entry| dock_win32::window_matches_process(entry.hwnd, entry.owner_pid))
                 .and_then(|entry| process_exe_path(entry.owner_pid));
             trigger_pixpin_screenshot(exact_exe);
         }
@@ -1578,17 +1620,7 @@ fn execute_widget_action(
                 d.hide();
             }
             if let Some(popup) = clock_popup.as_mut() {
-                let notifications: Vec<NotificationSummary> = state
-                    .items
-                    .iter()
-                    .filter(|item| item.unread_badge > 0)
-                    .map(|item| NotificationSummary {
-                        app_name: item.name.clone(),
-                        count: item.unread_badge,
-                        hwnd: item.windows.first().map(|w| w.hwnd).unwrap_or(0),
-                        executable: item.executable.clone(),
-                    })
-                    .collect();
+                let notifications = unread_summaries(state);
                 popup.toggle(
                     notifications,
                     anchor_screen.0,

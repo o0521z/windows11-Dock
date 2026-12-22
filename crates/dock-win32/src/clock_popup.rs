@@ -16,7 +16,7 @@ pub struct NotificationSummary {
     pub app_name: String,
     pub count: u32,
     pub hwnd: u64,
-    pub executable: String,
+    pub process_id: u32,
 }
 
 /// Pure-Rust Gregorian calendar helper: returns whether `year` is a leap year.
@@ -29,7 +29,13 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 30,
     }
 }
@@ -37,9 +43,12 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
 /// Sakamoto's algorithm: returns weekday as `0 = Mon, 1 = Tue, ..., 6 = Sun` (Chinese calendar order).
 pub fn monday_first_weekday(year: i32, month: u32, day: u32) -> usize {
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let y = if month < 3 { year - 1 } else { year };
-    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[(month.clamp(1, 12) - 1) as usize] + day as i32)
-        .rem_euclid(7) as usize;
+    let y = i64::from(year) - i64::from(month < 3);
+    let sun0 = (y + y.div_euclid(4) - y.div_euclid(100)
+        + y.div_euclid(400)
+        + i64::from(T[(month.clamp(1, 12) - 1) as usize])
+        + i64::from(day))
+    .rem_euclid(7) as usize;
     (sun0 + 6) % 7
 }
 
@@ -49,8 +58,11 @@ pub fn build_month_grid(year: i32, month: u32) -> [(u32, bool); 42] {
     let mut grid = [(1u32, false); 42];
     let first_wd = monday_first_weekday(year, month, 1);
     let cur_days = days_in_month(year, month);
-    let (prev_y, prev_m) = shift_month(year, month, -1);
-    let prev_days = days_in_month(prev_y, prev_m);
+    let prev_days = if month <= 1 {
+        31
+    } else {
+        days_in_month(year, month - 1)
+    };
 
     for (i, slot) in grid.iter_mut().enumerate() {
         if i < first_wd {
@@ -69,9 +81,12 @@ pub fn build_month_grid(year: i32, month: u32) -> [(u32, bool); 42] {
 
 /// Shifts `(year, month)` by `delta` months (`-1` or `+1`), clamped safely to `1970..=2100`.
 pub fn shift_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
-    let total = year * 12 + (month.clamp(1, 12) as i32 - 1) + delta;
+    let total = i64::from(year) * 12 + i64::from(month.clamp(1, 12)) - 1 + i64::from(delta);
     let clamped = total.clamp(1970 * 12, 2100 * 12 + 11);
-    (clamped.div_euclid(12), (clamped.rem_euclid(12) + 1) as u32)
+    (
+        clamped.div_euclid(12) as i32,
+        (clamped.rem_euclid(12) + 1) as u32,
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -87,7 +102,9 @@ fn chinese_weekday(sunday_zero: u8) -> &'static str {
     }
 }
 
+#[cfg(any(windows, test))]
 const LOGICAL_W: i32 = 312;
+#[cfg(any(windows, test))]
 const LOGICAL_H_BASE: i32 = 368;
 
 /// Built-in native Calendar & Notification Center popup window.
@@ -144,6 +161,7 @@ impl ClockCalendarPopup {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ClockPopupState>;
                 if !ptr.is_null() {
                     if msg == WM_NCDESTROY {
+                        let _ = KillTimer(Some(hwnd), 1);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         drop(Rc::from_raw(ptr));
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -176,34 +194,28 @@ impl ClockCalendarPopup {
                         WM_LBUTTONUP => {
                             let px = (lparam.0 & 0xFFFF) as i16 as i32;
                             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                            let action = {
-                                let mut st = state.borrow_mut();
-                                let lx = if st.physical.0 > 0 {
-                                    px * st.logical.0 / st.physical.0
-                                } else {
-                                    px
-                                };
-                                let ly = if st.physical.1 > 0 {
-                                    py * st.logical.1 / st.physical.1
-                                } else {
-                                    py
-                                };
-                                st.handle_click(lx, ly)
-                            };
+                            let now = GetLocalTime();
+                            let action = state.borrow_mut().handle_click(
+                                px,
+                                py,
+                                (now.wYear as i32, now.wMonth as u32),
+                            );
                             match action {
                                 ClockClickAction::Repaint => {
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                 }
-                                ClockClickAction::FocusApp { hwnd: target, exe } => {
+                                ClockClickAction::FocusApp { hwnd: target, pid } => {
                                     hide();
-                                    let _ = crate::launch_or_activate(
-                                        &exe,
-                                        (target != 0).then_some(target),
-                                    );
+                                    if crate::window_matches_process(target, pid) {
+                                        let _ = crate::launch_or_activate("", Some(target));
+                                    }
                                 }
                                 ClockClickAction::OpenNotificationSettings => {
                                     hide();
-                                    let _ = crate::launch_or_activate("ms-settings:notifications", None);
+                                    let _ = crate::launch_or_activate(
+                                        "ms-settings:notifications",
+                                        None,
+                                    );
                                 }
                                 ClockClickAction::OpenSystemNotifications => {
                                     hide();
@@ -230,7 +242,7 @@ impl ClockCalendarPopup {
                                 return LRESULT(0);
                             }
 
-                            let scale = (pw as f32 / st.logical.0 as f32).clamp(1.0, 4.0);
+                            let scale = crate::tray_popup::fit_scale(st.logical, (pw, ph));
                             let sc = |v: i32| ((v as f32) * scale).round() as i32;
                             let now = GetLocalTime();
 
@@ -259,6 +271,11 @@ impl ClockCalendarPopup {
                                 ) {
                                     if !bits.is_null() {
                                         let old_bm = SelectObject(mem_dc, HGDIOBJ(hbm.0));
+                                        std::ptr::write_bytes(
+                                            bits.cast::<u8>(),
+                                            0,
+                                            (pw * ph * 4) as usize,
+                                        );
                                         let pixels = std::slice::from_raw_parts_mut(
                                             bits as *mut u8,
                                             (pw as usize) * (ph as usize) * 4,
@@ -392,7 +409,10 @@ impl ClockCalendarPopup {
                                                 12,
                                                 500,
                                                 fg_main,
-                                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                                DT_CENTER
+                                                    | DT_VCENTER
+                                                    | DT_SINGLELINE
+                                                    | DT_NOPREFIX,
                                             );
                                         }
 
@@ -412,7 +432,10 @@ impl ClockCalendarPopup {
                                                 11,
                                                 500,
                                                 fg_muted,
-                                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                                DT_CENTER
+                                                    | DT_VCENTER
+                                                    | DT_SINGLELINE
+                                                    | DT_NOPREFIX,
                                             );
                                         }
 
@@ -446,7 +469,10 @@ impl ClockCalendarPopup {
                                                 12,
                                                 if is_today { 600 } else { 400 },
                                                 color,
-                                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                                DT_CENTER
+                                                    | DT_VCENTER
+                                                    | DT_SINGLELINE
+                                                    | DT_NOPREFIX,
                                             );
                                         }
 
@@ -472,11 +498,14 @@ impl ClockCalendarPopup {
                                                     | DT_END_ELLIPSIS,
                                             );
                                         } else {
-                                            for (i, n) in st.notifications.iter().take(2).enumerate()
+                                            for (i, n) in
+                                                st.notifications.iter().take(2).enumerate()
                                             {
                                                 let row_y = notif_top + i as i32 * 22;
-                                                let line =
-                                                    format!("● {} · {} 条未读", n.app_name, n.count);
+                                                let line = format!(
+                                                    "● {} · {} 条未读",
+                                                    n.app_name, n.count
+                                                );
                                                 draw_text(
                                                     mem_dc,
                                                     &line,
@@ -535,20 +564,10 @@ impl ClockCalendarPopup {
                                                 bits.cast::<u8>(),
                                                 (pw as usize) * (ph as usize) * 4,
                                             );
-                                            let bg = [data[0], data[1], data[2]];
-                                            for pixel in data.chunks_exact_mut(4) {
-                                                if pixel[..3] == bg {
-                                                    for c in &mut pixel[..3] {
-                                                        *c = (*c as u16 * 168 / 255) as u8;
-                                                    }
-                                                    pixel[3] = 168;
-                                                } else {
-                                                    pixel[3] = 255;
-                                                }
-                                            }
+                                            crate::tray_popup::repair_alpha(data, 168);
                                         }
-
-                                        let _ = BitBlt(hdc, 0, 0, pw, ph, Some(mem_dc), 0, 0, SRCCOPY);
+                                        let _ =
+                                            BitBlt(hdc, 0, 0, pw, ph, Some(mem_dc), 0, 0, SRCCOPY);
                                         let _ = SelectObject(mem_dc, old_bm);
                                     }
                                     let _ = DeleteObject(HGDIOBJ(hbm.0));
@@ -678,6 +697,23 @@ impl ClockCalendarPopup {
         self.visible = false;
     }
 
+    #[cfg(windows)]
+    pub fn refresh(&mut self, notifications: Vec<NotificationSummary>) {
+        if !self.is_visible() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        if st.notifications == notifications {
+            return;
+        }
+        st.notifications = notifications;
+        drop(st);
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(self.hwnd as *mut _);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     pub fn toggle(
         &mut self,
         notifications: Vec<NotificationSummary>,
@@ -693,6 +729,7 @@ impl ClockCalendarPopup {
 
         #[cfg(windows)]
         unsafe {
+            use crate::tray_popup::{axis, fit_scale, monitor_scale};
             use std::ffi::c_void;
             use windows::Win32::Foundation::HWND;
             use windows::Win32::Graphics::Dwm::{
@@ -700,18 +737,36 @@ impl ClockCalendarPopup {
             };
             use windows::Win32::Graphics::Gdi::InvalidateRect;
             use windows::Win32::System::SystemInformation::GetLocalTime;
-            use windows::Win32::UI::HiDpi::GetDpiForWindow;
             use windows::Win32::UI::WindowsAndMessaging::{
                 SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, SW_SHOW,
             };
 
             let hwnd = HWND(self.hwnd as *mut c_void);
             let now = GetLocalTime();
-            let extra_rows = notifications.len().min(2).saturating_sub(1) as i32;
-            let logical_h = LOGICAL_H_BASE + extra_rows * 22;
-            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let phys_w = (LOGICAL_W * dpi + 48) / 96;
-            let phys_h = (logical_h * dpi + 48) / 96;
+            // Reserve the second row so live badge changes never move a button under the cursor.
+            let logical_h = LOGICAL_H_BASE + 22;
+            let available = anchor_y
+                .saturating_sub(monitor.top)
+                .saturating_sub(22)
+                .max(1);
+            let scale = monitor_scale(anchor_x, anchor_y).min(fit_scale(
+                (LOGICAL_W, logical_h),
+                (monitor.width.saturating_sub(16).max(1), available),
+            ));
+            let (left, phys_w) = axis(
+                monitor.left,
+                monitor.width,
+                anchor_x,
+                (LOGICAL_W as f32 * scale).round() as i32,
+                true,
+            );
+            let (top, phys_h) = axis(
+                monitor.top,
+                monitor.height,
+                anchor_y.saturating_sub(14),
+                (logical_h as f32 * scale).round() as i32,
+                false,
+            );
 
             {
                 let mut st = self.state.borrow_mut();
@@ -722,13 +777,6 @@ impl ClockCalendarPopup {
                 st.logical = (LOGICAL_W, logical_h);
                 st.physical = (phys_w, phys_h);
             }
-
-            let mut left = anchor_x.saturating_sub(phys_w / 2);
-            let mut top = anchor_y.saturating_sub(phys_h).saturating_sub(14);
-            let right = monitor.left.saturating_add(monitor.width);
-            let bottom = monitor.top.saturating_add(monitor.height);
-            left = left.clamp(monitor.left + 8, right.saturating_sub(phys_w + 8).max(monitor.left));
-            top = top.clamp(monitor.top + 8, bottom.saturating_sub(phys_h + 8).max(monitor.top));
 
             let dark_val: i32 = if dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
@@ -745,10 +793,28 @@ impl ClockCalendarPopup {
                 std::mem::size_of::<u32>() as u32,
             );
 
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, phys_w, phys_h, Default::default());
+            if SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                phys_w,
+                phys_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            )
+            .is_err()
+            {
+                return;
+            }
+            if SetTimer(Some(hwnd), 1, 1000, None) == 0 {
+                return;
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
+            if !self.is_visible() {
+                self.hide();
+                return;
+            }
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetTimer(Some(hwnd), 1, 1000, None);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -779,68 +845,67 @@ impl Drop for ClockCalendarPopup {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Default)]
 struct ClockPopupState {
     view_year: i32,
     view_month: u32,
+    #[cfg(windows)]
     dark: bool,
+    #[cfg(windows)]
     acrylic: bool,
     notifications: Vec<NotificationSummary>,
     logical: (i32, i32),
     physical: (i32, i32),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
 enum ClockClickAction {
     None,
     Repaint,
-    FocusApp { hwnd: u64, exe: String },
+    FocusApp { hwnd: u64, pid: u32 },
     OpenNotificationSettings,
     OpenSystemNotifications,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl ClockPopupState {
-    fn handle_click(&mut self, lx: i32, ly: i32) -> ClockClickAction {
-        if (76..=104).contains(&ly) {
-            if (196..=224).contains(&lx) {
-                (self.view_year, self.view_month) = shift_month(self.view_year, self.view_month, -1);
-                return ClockClickAction::Repaint;
-            }
-            if (228..=268).contains(&lx) {
-                let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-                self.view_year = now.wYear as i32;
-                self.view_month = now.wMonth as u32;
-                return ClockClickAction::Repaint;
-            }
-            if (272..=298).contains(&lx) {
-                (self.view_year, self.view_month) = shift_month(self.view_year, self.view_month, 1);
-                return ClockClickAction::Repaint;
+    fn handle_click(&mut self, x: i32, y: i32, today: (i32, u32)) -> ClockClickAction {
+        use ClockClickAction::*;
+        if !(0..self.physical.0).contains(&x) || !(0..self.physical.1).contains(&y) {
+            return None;
+        }
+        let scale = crate::tray_popup::fit_scale(self.logical, self.physical);
+        let sc = |v: i32| (v as f32 * scale).round() as i32;
+        let hit = |l, r, t, b| (sc(l)..sc(r)).contains(&x) && (sc(t)..sc(b)).contains(&y);
+        for (l, r, delta) in [(196, 224, -1), (228, 268, 0), (272, 298, 1)] {
+            if hit(l, r, 78, 102) {
+                (self.view_year, self.view_month) = if delta == 0 {
+                    today
+                } else {
+                    shift_month(self.view_year, self.view_month, delta)
+                };
+                return Repaint;
             }
         }
-
-        let btn_y = self.logical.1 - 34;
-        if ly >= btn_y && ly <= btn_y + 24 {
-            if (18..=150).contains(&lx) {
-                return ClockClickAction::OpenNotificationSettings;
-            }
-            if (162..=294).contains(&lx) {
-                return ClockClickAction::OpenSystemNotifications;
-            }
+        let top = self.logical.1 - 34;
+        if hit(18, 150, top, top + 24) {
+            return OpenNotificationSettings;
         }
-
+        if hit(162, 294, top, top + 24) {
+            return OpenSystemNotifications;
+        }
         for (i, n) in self.notifications.iter().take(2).enumerate() {
-            let row_y = 308 + i as i32 * 22;
-            if ly >= row_y && ly <= row_y + 20 && (18..=294).contains(&lx) {
-                return ClockClickAction::FocusApp {
+            let y = 308 + i as i32 * 22;
+            if hit(18, 294, y, y + 20) {
+                return FocusApp {
                     hwnd: n.hwnd,
-                    exe: n.executable.clone(),
+                    pid: n.process_id,
                 };
             }
         }
-
-        ClockClickAction::None
+        None
     }
 }
 
@@ -876,6 +941,9 @@ fn paint_clock_bg(
 
     for px in buf.chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
+        if st.acrylic {
+            px[3] = 254;
+        }
     }
 
     // Horizontal dividers
@@ -893,7 +961,17 @@ fn paint_clock_bg(
 
     // Month nav buttons subtle pills
     for (lx, rx) in [(196, 224), (228, 268), (272, 298)] {
-        fill_rr(buf, bw, bh, sc(lx), sc(78), sc(rx - lx), sc(24), sc(6), pill_bg);
+        fill_rr(
+            buf,
+            bw,
+            bh,
+            sc(lx),
+            sc(78),
+            sc(rx - lx),
+            sc(24),
+            sc(6),
+            pill_bg,
+        );
     }
 
     // Highlight today cell in accent blue
@@ -904,14 +982,44 @@ fn paint_clock_bg(
             let row = (idx / 7) as i32;
             let x = 16 + col * 40 + 6;
             let y = 132 + row * 28;
-            fill_rr(buf, bw, bh, sc(x), sc(y), sc(28), sc(26), sc(13), accent_blue);
+            fill_rr(
+                buf,
+                bw,
+                bh,
+                sc(x),
+                sc(y),
+                sc(28),
+                sc(26),
+                sc(13),
+                accent_blue,
+            );
         }
     }
 
     // Footer action pills
     let btn_y = st.logical.1 - 34;
-    fill_rr(buf, bw, bh, sc(18), sc(btn_y), sc(132), sc(24), sc(7), pill_bg);
-    fill_rr(buf, bw, bh, sc(162), sc(btn_y), sc(132), sc(24), sc(7), pill_bg);
+    fill_rr(
+        buf,
+        bw,
+        bh,
+        sc(18),
+        sc(btn_y),
+        sc(132),
+        sc(24),
+        sc(7),
+        pill_bg,
+    );
+    fill_rr(
+        buf,
+        bw,
+        bh,
+        sc(162),
+        sc(btn_y),
+        sc(132),
+        sc(24),
+        sc(7),
+        pill_bg,
+    );
 }
 
 #[cfg(windows)]
@@ -966,6 +1074,63 @@ fn fill_rr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_boundaries_and_weekdays() {
+        assert_eq!(chinese_weekday(0), "星期日");
+        assert_eq!(chinese_weekday(6), "星期六");
+        assert!(is_leap_year(2000));
+        assert!(!is_leap_year(2100));
+        assert_eq!(shift_month(i32::MAX, 12, i32::MAX), (2100, 12));
+        assert_eq!(shift_month(i32::MIN, 1, i32::MIN), (1970, 1));
+        let mut weekday = 3; // Thursday, January 1 1970
+        for year in 1970..=2100 {
+            for month in 1..=12 {
+                let grid = build_month_grid(year, month);
+                let days = days_in_month(year, month) as usize;
+                assert_eq!(
+                    grid.iter().position(|&cell| cell == (1, true)),
+                    Some(weekday)
+                );
+                assert_eq!(grid.iter().filter(|v| v.1).count(), days);
+                weekday = (weekday + days) % 7;
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_clicks_match_scaled_buttons() {
+        use ClockClickAction::*;
+        let mut st = ClockPopupState {
+            view_year: 1970,
+            view_month: 1,
+            logical: (LOGICAL_W, LOGICAL_H_BASE + 22),
+            physical: (468, 585),
+            notifications: vec![NotificationSummary {
+                app_name: "Chat".into(),
+                count: 2,
+                hwnd: 25,
+                process_id: 12,
+            }],
+            ..Default::default()
+        };
+        let now = (2026, 12);
+        assert_eq!(st.handle_click(294, 117, now), Repaint);
+        assert_eq!(st.view_year, 1970);
+        assert_eq!(st.handle_click(336, 117, now), None);
+        assert_eq!(st.handle_click(342, 117, now), Repaint);
+        assert_eq!((st.view_year, st.view_month), now);
+        assert_eq!(st.handle_click(408, 117, now), Repaint);
+        assert_eq!((st.view_year, st.view_month), (2027, 1));
+        assert_eq!(
+            st.handle_click(27, 462, now),
+            FocusApp { hwnd: 25, pid: 12 }
+        );
+        assert_eq!(st.handle_click(27, 492, now), None);
+        assert_eq!(st.handle_click(27, 534, now), OpenNotificationSettings);
+        assert_eq!(st.handle_click(243, 534, now), OpenSystemNotifications);
+        assert_eq!(st.handle_click(-1, 534, now), None);
+    }
 
     #[test]
     fn calendar_math_handles_leap_years_weekdays_and_month_rollover() {

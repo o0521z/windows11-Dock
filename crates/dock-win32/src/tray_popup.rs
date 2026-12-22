@@ -10,6 +10,47 @@ use crate::{MonitorRect, Win32Error};
 #[cfg(windows)]
 use std::{cell::RefCell, rc::Rc};
 
+#[cfg(windows)]
+pub(crate) fn monitor_scale(x: i32, y: i32) -> f32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dpi, mut dy) = (96, 96);
+    unsafe {
+        let mon = MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x, y },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+    }
+    dpi.clamp(96, 480) as f32 / 96.
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn fit_scale(logical: (i32, i32), physical: (i32, i32)) -> f32 {
+    (physical.0 as f32 / logical.0.max(1) as f32)
+        .min(physical.1 as f32 / logical.1.max(1) as f32)
+        .clamp(0., 5.)
+}
+
+// GDI may zero the alpha channel of glyphs. Only the marked background
+// should show the backdrop, even if icon pixels happen to have the same RGB.
+#[cfg(any(windows, test))]
+pub(crate) fn repair_alpha(data: &mut [u8], alpha: u8) {
+    let Some(bg) = data.first_chunk::<4>().copied() else {
+        return;
+    };
+    for px in data.chunks_exact_mut(4) {
+        if px == bg {
+            for c in &mut px[..3] {
+                *c = (*c as u16 * alpha as u16 / 255) as u8;
+            }
+            px[3] = alpha;
+        } else {
+            px[3] = 255;
+        }
+    }
+}
+
 /// Built-in native grid popup displaying all active system tray icons captured by `SystemTrayHost`.
 pub struct TrayDrawerPopup {
     #[cfg(windows)]
@@ -196,7 +237,7 @@ impl TrayDrawerPopup {
                             }
 
                             // Render natively at true physical DPI pixels (1:1 BitBlt, zero StretchBlt blur!).
-                            let scale = (pw as f32 / lw as f32).clamp(1.0, 4.0);
+                            let scale = fit_scale((lw, lh), (pw, ph));
                             let sc = |v: i32| ((v as f32) * scale).round() as i32;
 
                             let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -355,29 +396,10 @@ impl TrayDrawerPopup {
                                                 bits.cast::<u8>(),
                                                 (pw as usize) * (ph as usize) * 4,
                                             );
-                                            let bg = [data[0], data[1], data[2]];
-                                            for pixel in data.chunks_exact_mut(4) {
-                                                if pixel[..3] == bg {
-                                                    for c in &mut pixel[..3] {
-                                                        *c = (*c as u16 * 144 / 255) as u8;
-                                                    }
-                                                    pixel[3] = 144;
-                                                } else {
-                                                    pixel[3] = 255;
-                                                }
-                                            }
+                                            crate::tray_popup::repair_alpha(data, 144);
                                         }
-                                        let _ = BitBlt(
-                                            hdc,
-                                            0,
-                                            0,
-                                            pw,
-                                            ph,
-                                            Some(mem_dc),
-                                            0,
-                                            0,
-                                            SRCCOPY,
-                                        );
+                                        let _ =
+                                            BitBlt(hdc, 0, 0, pw, ph, Some(mem_dc), 0, 0, SRCCOPY);
                                         let _ = SelectObject(mem_dc, old_bm);
                                     }
                                     let _ = DeleteObject(HGDIOBJ(hbm.0));
@@ -501,7 +523,9 @@ impl TrayDrawerPopup {
             use std::ffi::c_void;
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-            let _ = ShowWindow(HWND(self.hwnd as *mut c_void), SW_HIDE);
+            let h = HWND(self.hwnd as *mut c_void);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(h), 1);
+            let _ = ShowWindow(h, SW_HIDE);
             self.state.borrow_mut().reset();
         }
         self.visible = false;
@@ -563,25 +587,18 @@ impl TrayDrawerPopup {
                 SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SW_SHOW,
             };
 
-            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-            let mon = MonitorFromPoint(
-                windows::Win32::Foundation::POINT {
-                    x: anchor_x,
-                    y: anchor_y,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
-            let (mut dpi, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-            let scale = dpi.clamp(96, 480) as f32 / 96.;
+            let scale = monitor_scale(anchor_x, anchor_y);
             let available = anchor_y
                 .saturating_sub(monitor.top)
                 .saturating_sub(22)
-                .max(1);
+                .clamp(1, 4096);
             let rows = (((available as f32 / scale) as i32 - 40) / 46).clamp(1, 40) as usize;
             let capacity = rows * COLS as usize;
             let logical = drawer_dimensions(icons.len().min(capacity));
+            let scale = scale.min(fit_scale(
+                logical,
+                (monitor.width.saturating_sub(16).max(1), available),
+            ));
             let (left, w) = axis(
                 monitor.left,
                 monitor.width,
@@ -680,7 +697,7 @@ impl Drop for TrayDrawerPopup {
 }
 
 #[cfg(any(windows, test))]
-fn axis(start: i32, span: i32, anchor: i32, desired: i32, center: bool) -> (i32, i32) {
+pub(crate) fn axis(start: i32, span: i32, anchor: i32, desired: i32, center: bool) -> (i32, i32) {
     let span = span.max(1);
     let pad = if span > 16 { 8 } else { 0 };
     let size = desired.clamp(1, span - 2 * pad);
@@ -760,11 +777,13 @@ impl DrawerState {
         if x < 0 || y < 0 || x >= self.physical.0 || y >= self.physical.1 {
             return None;
         }
-        let x = x * self.logical.0 / self.physical.0;
-        let y = y * self.logical.1 / self.physical.1;
+        let scale = fit_scale(self.logical, self.physical);
+        let sc = |v: i32| (v as f32 * scale).round() as i32;
+        let size = sc(CELL_SIZE).max(1);
         for idx in 0..self.page().len() {
             let (cx, cy) = cell_origin(idx);
-            if x >= cx && x < cx + CELL_SIZE && y >= cy && y < cy + CELL_SIZE {
+            let (cx, cy) = (sc(cx), sc(cy));
+            if (cx..cx + size).contains(&x) && (cy..cy + size).contains(&y) {
                 return Some(idx);
             }
         }
@@ -784,13 +803,7 @@ unsafe fn client_to_screen(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i3
 /// Software-composites crisp rounded hover pills and high-DPI bilinear/area-filtered BGRA icons
 /// natively at true physical pixels (`width × height`) so 4K/HiDPI displays are razor-sharp.
 #[cfg(windows)]
-fn paint_drawer_pixels(
-    buf: &mut [u8],
-    width: usize,
-    height: usize,
-    scale: f32,
-    st: &DrawerState,
-) {
+fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, st: &DrawerState) {
     let sc = |v: i32| ((v as f32) * scale).round().max(1.0) as usize;
     let bg: [u8; 4] = if st.dark {
         [0x24, 0x1E, 0x1C, 0xFF]
@@ -799,6 +812,9 @@ fn paint_drawer_pixels(
     };
     for px in buf.chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
+        if st.acrylic {
+            px[3] = 254;
+        }
     }
 
     let footer_px = sc(FOOTER_H);
@@ -911,6 +927,9 @@ fn blit_premul_scaled(
     if sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) != Some(src.premultiplied_bgra.len())
         || sw == 0
         || sh == 0
+        || dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) != Some(dst.len())
+        || dx >= dst_w
+        || dy >= dst_h
         || target_dim == 0
     {
         return;
@@ -920,8 +939,8 @@ fn blit_premul_scaled(
     let sample_bilinear = |fx: f32, fy: f32| -> [u32; 4] {
         let cx = fx.clamp(0.0, (sw - 1) as f32);
         let cy = fy.clamp(0.0, (sh - 1) as f32);
-        let x0 = cx.floor() as usize;
-        let y0 = cy.floor() as usize;
+        let x0 = (cx.floor() as usize).min(sw - 1);
+        let y0 = (cy.floor() as usize).min(sh - 1);
         let x1 = (x0 + 1).min(sw - 1);
         let y1 = (y0 + 1).min(sh - 1);
         let tx = cx - x0 as f32;
@@ -949,13 +968,13 @@ fn blit_premul_scaled(
     let scale_y = sh as f32 / target_dim as f32;
     let downsampling = scale_x > 1.25 || scale_y > 1.25;
 
-    for py in 0..target_dim {
+    for py in 0..target_dim.min(dst_h - dy) {
         let ty = dy + py;
         if ty >= dst_h {
             continue;
         }
         let fy_center = (py as f32 + 0.5) * scale_y - 0.5;
-        for px in 0..target_dim {
+        for px in 0..target_dim.min(dst_w - dx) {
             let tx = dx + px;
             if tx >= dst_w {
                 continue;
@@ -988,7 +1007,9 @@ fn blit_premul_scaled(
             dst[doff] = (sb + (dst[doff] as u32 * inv_a) / 255).min(255) as u8;
             dst[doff + 1] = (sg + (dst[doff + 1] as u32 * inv_a) / 255).min(255) as u8;
             dst[doff + 2] = (sr + (dst[doff + 2] as u32 * inv_a) / 255).min(255) as u8;
-            dst[doff + 3] = 255;
+            if sa != 0 {
+                dst[doff + 3] = 255;
+            }
         }
     }
 }
@@ -996,6 +1017,31 @@ fn blit_premul_scaled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supersampling_and_alpha_edges() {
+        let bmp = dock_core::IconBitmap {
+            width: 2,
+            height: 2,
+            premultiplied_bgra: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255],
+        };
+        let mut out = [0, 0, 0, 255];
+        blit_premul_scaled(&mut out, 1, 1, &bmp, 0, 0, 1);
+        assert_eq!(out, [0, 0, 64, 255]);
+        blit_premul_scaled(&mut out, 1, 1, &bmp, usize::MAX, 0, usize::MAX);
+        assert_eq!(out, [0, 0, 64, 255]);
+        let mut pixels = [255, 100, 0, 254, 255, 100, 0, 255, 1, 2, 3, 0];
+        repair_alpha(&mut pixels, 144);
+        assert_eq!(pixels, [144, 56, 0, 144, 255, 100, 0, 255, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn hidpi_scale_respects_both_axes() {
+        assert_eq!(fit_scale((100, 200), (150, 300)), 1.5);
+        assert_eq!(fit_scale((100, 200), (200, 400)), 2.);
+        assert_eq!(fit_scale((100, 200), (500, 1000)), 5.);
+        assert_eq!(fit_scale((100, 200), (80, 100)), 0.5);
+    }
 
     #[test]
     fn blit_rejects_bad_storage_and_clips() {

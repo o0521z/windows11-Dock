@@ -850,6 +850,28 @@ pub fn open_windows_search() {
     send_shell_chord_fast_or_uia(b'S' as u16, Some(TaskbarUiaTarget::Search));
 }
 
+// A tray label is supplied by another application. Never use it as a
+// command, or dispatch the PixPin script to an arbitrary owner executable.
+#[cfg(any(windows, test))]
+fn pixpin_candidate(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        && !path[2..].contains([':', '"', '\0'])
+        && !path.split(['/', '\\']).any(|part| part == "..")
+        && path.rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case("pixpin.exe"))
+}
+
+#[test]
+fn pixpin_requires_local_absolute_executable() {
+    assert!(pixpin_candidate(r"C:\Program Files\PixPin\PIXPIN.EXE"));
+    assert!(pixpin_candidate(r"D:\截图工具\PixPin.exe"));
+    for bad in [r"PixPin.exe",r"C:\fake.cmd",r"C:\NotPixPin.exe",r"\\host\share\PixPin.exe",
+                r"C:\x\..\PixPin.exe",r"C:\PixPin.exe -r other",r"C:\x:PixPin.exe"] {
+        assert!(!pixpin_candidate(bad));
+    }
+}
+
 /// Triggers PixPin quick screenshot:
 /// 1. Primary: invokes PixPin 2.x official CLI (`PixPin.exe -r "pixpin.screenShotAndEdit()"`) on
 ///    the exact running PixPin binary (or standard install paths), completely flash-free and
@@ -862,7 +884,9 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
 
     #[cfg(windows)]
     {
-        SHELL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        let sequence = SHELL_SEQUENCE.fetch_add(1, SeqCst).wrapping_add(1);
+        let original = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
         let _ = std::thread::Builder::new()
             .name("dock-pixpin-shot".into())
             .spawn(move || unsafe {
@@ -873,7 +897,8 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let foreground = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                let current = || SHELL_SEQUENCE.load(SeqCst) == sequence
+                    && windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize == original;
 
                 // 1. Try PixPin's official CLI screenshot trigger (`PixPin.exe -r "pixpin.screenShotAndEdit()"`).
                 let mut candidates: Vec<PathBuf> = Vec::new();
@@ -898,13 +923,12 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                 if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
                     candidates.push(PathBuf::from(pf86).join("PixPin").join("PixPin.exe"));
                 }
-                candidates.push(PathBuf::from(r"D:\PixPin\PixPin.exe"));
-
-                if let Some(path) = std::env::var_os("PATH") {
-                    candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("PixPin.exe")));
-                }
+                // Avoid launching same-name binaries discovered via CWD, PATH or removable drives.
+                let mut tried = std::collections::HashSet::new();
                 for exe in candidates {
-                    if exe.is_absolute() && exe.is_file() {
+                    if !current() { return; }
+                    if exe.to_str().is_some_and(pixpin_candidate)
+                        && tried.insert(exe.to_string_lossy().to_ascii_lowercase()) && exe.is_file() {
                         if let Ok(mut child) = Command::new(&exe)
                             .args(["-r", "pixpin.screenShotAndEdit()"])
                             .creation_flags(CREATE_NO_WINDOW)
@@ -919,7 +943,7 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                                         break;
                                     }
                                     Ok(None) => {}
-                                    Err(_) => break,
+                                    Err(_) => { failed_fast = true; break; }
                                 }
                             }
                             if !failed_fast {
@@ -929,6 +953,7 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                     }
                 }
 
+                if !current() { return; }
                 // 2. Try invoking PixPin's native tray button directly via zero-flash UIA.
                 let mut triggered = false;
                 {
@@ -939,7 +964,7 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     if let Some(tray_hwnd) = primary_tray {
-                        triggered = invoke_shell_tray_button(tray_hwnd, TaskbarUiaTarget::PixPin);
+                        triggered = invoke_checked(tray_hwnd, TaskbarUiaTarget::PixPin, current);
                     }
                     if triggered {
                         std::thread::sleep(Duration::from_millis(80));
@@ -950,12 +975,11 @@ pub fn trigger_pixpin_screenshot(preferred_exe: Option<String>) {
                 }
 
                 // 3. Fallback: PixPin default Windows screenshot shortcut (`Ctrl + 1`).
-                if !foreground.0.is_null()
-                    && windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == foreground
+                if original != 0 && current()
                     && send_vk(VK_CONTROL.0, false, false)
                 {
                     std::thread::sleep(Duration::from_millis(20));
-                    let pressed = send_vk(b'1' as u16, false, false);
+                    let pressed = current() && send_vk(b'1' as u16, false, false);
                     std::thread::sleep(Duration::from_millis(25));
                     if pressed { send_vk(b'1' as u16, true, false); }
                     std::thread::sleep(Duration::from_millis(20));
