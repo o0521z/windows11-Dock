@@ -572,27 +572,60 @@ impl SystemTrayHost {
     /// Used as a reliable wake fallback when clicking a Dock app icon whose window is
     /// hidden-to-tray or refuses direct foreground activation.
     pub fn find_for_app(&self, pids: &[u32], executable: &str) -> Option<TrayIconEntry> {
-        let icons = self.snapshot_icons();
-        if let Some(entry) = icons.iter().find(|e| {
-            e.callback_msg >= 0x400 && e.owner_pid != 0 && pids.contains(&e.owner_pid)
-        }) {
-            return Some(entry.clone());
-        }
-        if !executable.is_empty()
-            && !executable.starts_with("pid:")
-            && !is_shared_system_host(executable)
-        {
-            if let Some(entry) = icons.iter().find(|e| {
-                e.callback_msg >= 0x400
-                    && e.owner_pid != 0
-                    && process_exe_path(e.owner_pid)
-                        .is_some_and(|exe| exe.eq_ignore_ascii_case(executable))
-            }) {
-                return Some(entry.clone());
-            }
-        }
-        None
+        wake_icon(self.snapshot_icons(), pids, executable, process_exe_path)
     }
+}
+
+fn wake_icon(
+    icons: Vec<TrayIconEntry>,
+    pids: &[u32],
+    executable: &str,
+    path: impl Fn(u32) -> Option<String>,
+) -> Option<TrayIconEntry> {
+    if is_shared_system_host(executable) {
+        return None;
+    }
+    let mut candidates = icons.into_iter().filter(|e| {
+        !e.hidden
+            && e.owner_pid != 0
+            && e.owner_pid != std::process::id()
+            && (0x400..=0xffff).contains(&e.callback_msg)
+            && (pids.is_empty() || pids.contains(&e.owner_pid))
+            && path(e.owner_pid).is_some_and(|exe| {
+                !is_shared_system_host(&exe)
+                    && (exe.eq_ignore_ascii_case(executable)
+                        || (!pids.is_empty() && executable == format!("pid:{}", e.owner_pid)))
+            })
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first)
+}
+
+#[test]
+fn wake_requires_unambiguous_live_identity() {
+    let pid = std::process::id() + 1;
+    let icon = TrayIconEntry {
+        owner_pid: pid,
+        hwnd: 1,
+        uid: 1,
+        callback_msg: 0x400,
+        version: 4,
+        tooltip: String::new(),
+        hidden: false,
+        guid: [0; 16],
+        icon: None,
+    };
+    let find = |pids: &[u32], count, name: &str| {
+        wake_icon(vec![icon.clone(); count], pids, name, |_| {
+            Some(name.to_lowercase())
+        })
+    };
+    assert!(find(&[], 1, "FlClash.exe").is_some());
+    assert!(find(&[pid], 1, "FlClash.exe").is_some());
+    assert!(find(&[pid + 1], 1, "FlClash.exe").is_none());
+    assert!(find(&[pid], 2, "FlClash.exe").is_none());
+    assert!(find(&[pid], 1, "Explorer.exe").is_none());
+    assert!(find(&[], 1, "ApplicationFrameHost.exe").is_none());
 }
 
 impl Drop for SystemTrayHost {

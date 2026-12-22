@@ -702,6 +702,7 @@ fn run_event_loop(
         let mut last_slow_poll = Instant::now();
         let mut last_edge_poll = Instant::now();
         let mut pending_window_resync: Option<Instant> = None;
+        let mut pending_wake = None;
         let mut pressed_icon = false;
         let mut pressed_widget = None;
         let mut pressed_wake = false;
@@ -772,6 +773,7 @@ fn run_event_loop(
                         | WindowUiEvent::FilesDropped(_)
                         | WindowUiEvent::ToggleDockHotkey
                 ) {
+                    pending_wake = None;
                     state.hovered_item = None;
                     state.hover_preview = None;
                     preview_due = None;
@@ -955,30 +957,50 @@ fn run_event_loop(
                                     pending_window_resync = Some(Instant::now());
                                     continue;
                                 }
+                                pending_wake = None;
                                 if hwnds.is_empty() {
                                     physics.trigger_bounce(idx);
                                     needs_redraw = true;
                                 }
+                                let pids: Vec<_> = item
+                                    .windows
+                                    .iter()
+                                    .filter(|w| hwnds.contains(&w.hwnd))
+                                    .map(|w| w.process_id)
+                                    .collect();
+                                let (sx, sy) = window.client_to_screen(x, y);
+                                // A tray-only pinned app may silently accept a second launch.
+                                let wake =
+                                    || tray_host.as_ref()?.find_for_app(&pids, &item.executable);
+                                if hwnds.is_empty()
+                                    && wake().is_some_and(|entry| {
+                                        dock_win32::systray::dispatch_tray_click(
+                                            &entry,
+                                            dock_win32::systray::TrayClickKind::LeftClick,
+                                            sx,
+                                            sy,
+                                        )
+                                    })
+                                {
+                                    pending_window_resync =
+                                        Some(Instant::now() + Duration::from_millis(120));
+                                    continue;
+                                }
                                 if let Err(err) = toggle_or_launch_app(&item.executable, &hwnds) {
-                                    let pids: Vec<u32> = item
-                                        .windows
-                                        .iter()
-                                        .map(|w| w.process_id)
-                                        .filter(|&pid| pid != 0)
-                                        .collect();
-                                    let woken_via_tray = tray_host
-                                        .as_ref()
-                                        .and_then(|h| h.find_for_app(&pids, &item.executable))
-                                        .is_some_and(|entry| {
-                                            let (sx, sy) = window.client_to_screen(x, y);
-                                            dock_win32::dispatch_tray_click(
-                                                &entry,
-                                                dock_win32::TrayClickKind::LeftClick,
-                                                sx,
-                                                sy,
-                                            )
-                                        });
-                                    if !woken_via_tray {
+                                    if let Some(entry) = (!hwnds.is_empty()).then(wake).flatten() {
+                                        // Give asynchronous window switches time to settle.
+                                        pending_wake = Some((
+                                            Instant::now() + Duration::from_millis(150),
+                                            unsafe {
+                                                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                                            },
+                                            entry,
+                                            item.executable.clone(),
+                                            pids,
+                                            sx,
+                                            sy,
+                                        ));
+                                    } else {
                                         warn!(app = %item.name, %err, "toggle/launch failed");
                                     }
                                 }
@@ -1574,6 +1596,47 @@ fn run_event_loop(
             }
 
             let now = Instant::now();
+            if pending_wake.as_ref().is_some_and(|w| now >= w.0) {
+                if let Some((_, original_fg, entry, exe, pids, sx, sy)) = pending_wake.take() {
+                    let fg =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    if fg == original_fg
+                        && !pids
+                            .iter()
+                            .any(|&pid| dock_win32::window_matches_process(fg.0 as u64, pid))
+                        && tray_host
+                            .as_ref()
+                            .and_then(|h| h.find_for_app(&pids, &exe))
+                            .is_some_and(|live| {
+                                (
+                                    live.hwnd,
+                                    live.owner_pid,
+                                    live.uid,
+                                    live.guid,
+                                    live.callback_msg,
+                                    live.version,
+                                ) == (
+                                    entry.hwnd,
+                                    entry.owner_pid,
+                                    entry.uid,
+                                    entry.guid,
+                                    entry.callback_msg,
+                                    entry.version,
+                                )
+                            })
+                    {
+                        if !dock_win32::systray::dispatch_tray_click(
+                            &entry,
+                            dock_win32::systray::TrayClickKind::LeftClick,
+                            sx,
+                            sy,
+                        ) {
+                            warn!(%exe,"tray wake failed");
+                        }
+                        pending_window_resync = Some(now + Duration::from_millis(120));
+                    }
+                }
+            }
             let dt = (now - last_tick).as_secs_f32();
             last_tick = now;
 

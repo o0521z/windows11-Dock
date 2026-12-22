@@ -77,11 +77,10 @@ impl TrayDrawerPopup {
             };
             use windows::Win32::Graphics::Gdi::{
                 BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-                DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkMode,
-                SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-                DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-                DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-                TRANSPARENT,
+                DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+                BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+                DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE,
+                DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
             };
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -141,12 +140,12 @@ impl TrayDrawerPopup {
                         }
                         WM_MOUSEWHEEL => {
                             let mut st = state.borrow_mut();
-                            let step = st.capacity;
-                            if (wparam.0 >> 16) as i16 > 0 {
-                                st.offset = st.offset.saturating_sub(step);
-                            } else if st.offset + step < st.icons.len() {
-                                st.offset += step;
-                            }
+                            st.offset = scroll_page(
+                                st.offset,
+                                st.capacity,
+                                st.icons.len(),
+                                (wparam.0 >> 16) as i16,
+                            );
                             st.hovered = None;
                             st.pending = None;
                             drop(st);
@@ -592,10 +591,7 @@ impl TrayDrawerPopup {
                 .saturating_sub(monitor.top)
                 .saturating_sub(22)
                 .clamp(1, 4096);
-            let rows = (((available as f32 / scale) as i32 - (PAD * 2 + FOOTER_H))
-                / (CELL_SIZE + CELL_GAP))
-                .clamp(1, 40) as usize;
-            let capacity = rows * COLS as usize;
+            let capacity = page_capacity(available, scale);
             let logical = drawer_dimensions(icons.len().min(capacity));
             let scale = scale.min(fit_scale(
                 logical,
@@ -671,7 +667,8 @@ impl TrayDrawerPopup {
                     st.reset();
                     st.offset = 0;
                 }
-                if st.offset >= icons.len() {
+                if st.offset >= icons.len() || st.capacity != capacity {
+                    st.reset();
                     st.offset = 0;
                 }
                 if st.pending.as_ref().is_some_and(|(e, _, _)| {
@@ -773,7 +770,34 @@ const CELL_GAP: i32 = 2;
 const PAD: i32 = 6;
 #[cfg(any(windows, test))]
 const FOOTER_H: i32 = 20;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn scroll_page(offset: usize, step: usize, count: usize, delta: i16) -> usize {
+    if delta > 0 {
+        offset.saturating_sub(step)
+    } else if delta < 0 && offset.saturating_add(step) < count {
+        offset + step
+    } else {
+        offset
+    }
+}
+
+#[test]
+fn partial_last_page_stops_and_reverses() {
+    assert_eq!(scroll_page(0, 12, 17, -120), 12);
+    assert_eq!(scroll_page(12, 12, 17, -120), 12);
+    assert_eq!(scroll_page(12, 12, 17, 120), 0);
+    assert_eq!(scroll_page(0, 12, 12, -120), 0);
+    assert_eq!(scroll_page(0, 12, 17, 0), 0);
+}
+
+#[cfg(any(windows, test))]
+fn page_capacity(available: i32, scale: f32) -> usize {
+    let rows = ((available as f32 / scale) as i32 - PAD * 2 - FOOTER_H + CELL_GAP)
+        / (CELL_SIZE + CELL_GAP);
+    rows.clamp(1, 40) as usize * COLS as usize
+}
+
+#[cfg(any(windows, test))]
 const ICON_DRAW_SIZE: i32 = 18;
 
 #[cfg(any(windows, test))]
@@ -835,20 +859,50 @@ impl DrawerState {
             .or_else(|| self.icons.get(abs).and_then(|e| e.icon.as_ref()))
     }
     fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 || x >= self.physical.0 || y >= self.physical.1 {
-            return None;
+        cell_at(self.logical, self.physical, self.page().len(), x, y)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cell_at(
+    logical: (i32, i32),
+    physical: (i32, i32),
+    count: usize,
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    if x < 0 || y < 0 || x >= physical.0 || y >= physical.1 {
+        return None;
+    }
+    let scale = fit_scale(logical, physical);
+    let sc = |v: i32| (v as f32 * scale).round() as i32;
+    let size = sc(CELL_SIZE).max(1);
+    for idx in 0..count {
+        let (cx, cy) = cell_origin(idx);
+        let (cx, cy) = (sc(cx), sc(cy));
+        if (cx..cx + size).contains(&x) && (cy..cy + size).contains(&y) {
+            return Some(idx);
         }
-        let scale = fit_scale(self.logical, self.physical);
-        let sc = |v: i32| (v as f32 * scale).round() as i32;
-        let size = sc(CELL_SIZE).max(1);
-        for idx in 0..self.page().len() {
-            let (cx, cy) = cell_origin(idx);
-            let (cx, cy) = (sc(cx), sc(cy));
-            if (cx..cx + size).contains(&x) && (cy..cy + size).contains(&y) {
-                return Some(idx);
-            }
-        }
-        None
+    }
+    None
+}
+
+#[test]
+fn compact_pages_hit_only_occupied_cells() {
+    let logical = drawer_dimensions(17);
+    assert_eq!(logical, (214, 132));
+    assert_eq!(page_capacity(131, 1.), 12);
+    assert_eq!(cell_at((150, 52), (150, 52), 0, 10, 10), None);
+    for scale in [1_f32, 1.25, 1.5, 2.] {
+        let sc = |x: i32| (x as f32 * scale).round() as i32;
+        let physical = (sc(214), sc(132));
+        assert_eq!(page_capacity(physical.1, scale), 18);
+        let hit = |x, y| cell_at(logical, physical, 17, sc(x), sc(y));
+        assert_eq!(hit(6, 6), Some(0));
+        assert_eq!(hit(38, 6), None);
+        assert_eq!(hit(143, 75), Some(16));
+        assert_eq!(hit(178, 75), None);
+        assert_eq!(hit(10, 115), None);
     }
 }
 
@@ -882,7 +936,12 @@ fn tray_draw_size(src: usize, target: usize, cell: usize, scale: f32) -> usize {
 fn tray_native_sizes_and_fractional_box_filter() {
     for (scale, expected) in [(1.0, 16), (1.25, 16), (1.5, 32), (2.0, 32)] {
         assert_eq!(
-            tray_draw_size(16, (26.0_f32 * scale).round() as usize, 84, scale),
+            tray_draw_size(
+                16,
+                (ICON_DRAW_SIZE as f32 * scale).round() as usize,
+                (CELL_SIZE as f32 * scale).round() as usize,
+                scale
+            ),
             expected
         );
     }

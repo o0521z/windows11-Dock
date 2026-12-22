@@ -240,20 +240,15 @@ pub fn install_crash_handler(log_path: std::path::PathBuf) {
 
 #[cfg(windows)]
 fn is_process_foreground(target_hwnd: windows::Win32::Foundation::HWND, target_pid: u32) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let fg = GetForegroundWindow();
-        if fg == target_hwnd {
-            return true;
-        }
-        if !fg.0.is_null() && target_pid != 0 {
-            let mut fg_pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            if fg_pid == target_pid {
-                return true;
-            }
-        }
-        false
+        // Explorer, UWP hosts and browsers can own unrelated top-level windows.
+        let root = GetAncestor(target_hwnd, GA_ROOTOWNER);
+        window_matches_process(fg.0 as u64, target_pid)
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && (fg == target_hwnd || (!root.0.is_null() && GetAncestor(fg, GA_ROOTOWNER) == root))
     }
 }
 
@@ -263,12 +258,13 @@ fn is_process_foreground(target_hwnd: windows::Win32::Foundation::HWND, target_p
 fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetLastActivePopup,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, ShowWindowAsync, SwitchToThisWindow, SW_RESTORE,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, SW_RESTORE,
     };
 
     unsafe {
@@ -277,24 +273,37 @@ fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
         }
 
         let mut target_pid = 0u32;
-        let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
-        if target_pid != 0 {
-            let _ = AllowSetForegroundWindow(target_pid);
+        if GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) == 0
+            || target_pid == 0
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
+            return false;
         }
-
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        let _ = AllowSetForegroundWindow(target_pid);
+        let restore = |h| {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
             }
-        }
-
+        };
+        restore(hwnd);
         let popup = GetLastActivePopup(hwnd);
-        let target = if !popup.0.is_null() && popup != hwnd && IsWindowVisible(popup).as_bool() {
+        let target = if popup != hwnd
+            && window_matches_process(popup.0 as u64, target_pid)
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+            && !IsHungAppWindow(popup).as_bool()
+        {
+            restore(popup);
             popup
         } else {
             hwnd
         };
+        let mut pid = 0;
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut pid));
+        if target_tid == 0 || pid != target_pid || !IsWindowEnabled(target).as_bool() {
+            return false;
+        }
 
         // 1. Direct activation (fast path).
         let _ = SetForegroundWindow(target);
@@ -302,7 +311,7 @@ fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
             return true;
         }
 
-        // 2. Official taskbar / Alt-Tab window switch API (handles WS_EX_NOACTIVATE callers).
+        // 2. Try the legacy window switch API.
         SwitchToThisWindow(target, true);
         if is_process_foreground(target, target_pid) {
             return true;
@@ -316,29 +325,40 @@ fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
         } else {
             0
         };
-        let attached_fg = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target = target_tid != 0
-            && target_tid != cur_tid
-            && target_tid != fg_tid
-            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
-
-        if attached_target {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        struct Attachment(u32, u32);
+        impl Drop for Attachment {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = AttachThreadInput(self.0, self.1, false);
+                }
+            }
         }
-        if attached_fg {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        let attach = |tid| {
+            (tid != 0 && tid != cur_tid && AttachThreadInput(cur_tid, tid, true).as_bool())
+                .then(|| Attachment(cur_tid, tid))
+        };
+        if !window_matches_process(target.0 as u64, target_pid) || IsHungAppWindow(target).as_bool()
+        {
+            return false;
+        }
+        {
+            let _foreground =
+                (!fg.0.is_null() && !IsHungAppWindow(fg).as_bool()).then(|| attach(fg_tid));
+            let _target = (target_tid != fg_tid).then(|| attach(target_tid));
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
         }
         if is_process_foreground(target, target_pid) {
             return true;
         }
 
-        // 4. Harmless unassigned virtual key (0xFF) refreshes foreground permission without
-        // triggering any application menu bar (unlike VK_MENU).
+        // 4. Last resort only. Synthetic input is observable and subject to UIPI.
+        if !window_matches_process(target.0 as u64, target_pid)
+            || !IsWindowVisible(target).as_bool()
+            || GetForegroundWindow() != fg
+        {
+            return is_process_foreground(target, target_pid);
+        }
         let inputs = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -360,7 +380,14 @@ fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
                 },
             },
         ];
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let size = std::mem::size_of::<INPUT>() as i32;
+        let sent = SendInput(&inputs, size);
+        if sent == 1 {
+            let _ = SendInput(&inputs[1..], size);
+        }
+        if sent != 2 || !window_matches_process(target.0 as u64, target_pid) {
+            return is_process_foreground(target, target_pid);
+        }
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
         if !is_process_foreground(target, target_pid) {
@@ -466,7 +493,7 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE,
+            GetForegroundWindow, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE,
         };
 
         if window_hwnds.is_empty() {
@@ -489,7 +516,7 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
                 .ok_or_else(|| Win32Error::Api("application window closed".into()))?;
             let hwnd = HWND(raw as *mut _);
             if minimize {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             } else if !activate_window_reliably(hwnd) {
                 return Err(Win32Error::Api("foreground activation denied".into()));
             }
