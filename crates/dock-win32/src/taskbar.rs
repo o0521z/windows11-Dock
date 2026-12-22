@@ -133,15 +133,39 @@ impl Drop for TaskbarGuard {
     }
 }
 
+/// Locates Windows Explorer's real primary taskbar (`Shell_TrayWnd`), explicitly skipping
+/// any hidden `Shell_TrayWnd` spy window hosted by our own process (`SystemTrayHost`).
+#[cfg(windows)]
+pub fn find_explorer_tray_wnd() -> Option<windows::Win32::Foundation::HWND> {
+    unsafe {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+
+        let own_pid = std::process::id();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = None;
+        while let Ok(hwnd) = FindWindowExW(None, cursor, w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !seen.insert(hwnd.0) {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != own_pid {
+                return Some(hwnd);
+            }
+            cursor = Some(hwnd);
+        }
+        None
+    }
+}
+
 /// Returns `true` if the native Windows 11 taskbar is currently configured to auto-hide.
 pub fn is_native_taskbar_autohide() -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows::core::{w, PCWSTR};
         use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
-        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
-        let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        let hwnd = find_explorer_tray_wnd().unwrap_or_default();
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
@@ -164,12 +188,10 @@ pub fn set_native_taskbar_autohide(enabled: bool) {
 
     #[cfg(windows)]
     unsafe {
-        use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::LPARAM;
         use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
-        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
-        let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        let hwnd = find_explorer_tray_wnd().unwrap_or_default();
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
@@ -215,11 +237,11 @@ pub fn enforce_native_taskbar_hidden() -> bool {
     unsafe {
         use windows::core::{w, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE,
+            FindWindowExW, IsWindowVisible, ShowWindow, SW_HIDE,
         };
 
         let mut rehidden = false;
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if let Some(primary) = find_explorer_tray_wnd() {
             if IsWindowVisible(primary).as_bool() {
                 let _ = ShowWindow(primary, SW_HIDE);
                 rehidden |= !IsWindowVisible(primary).as_bool();
@@ -257,12 +279,12 @@ pub fn set_native_taskbar_visible(visible: bool) {
     unsafe {
         use windows::core::{w, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, FindWindowW, ShowWindow, SW_HIDE, SW_SHOW,
+            FindWindowExW, ShowWindow, SW_HIDE, SW_SHOW,
         };
 
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
 
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if let Some(primary) = find_explorer_tray_wnd() {
             if visible {
                 // Also runs in dock-watchdog after a crash.
                 crate::sysinfo::restore_tray_layer(primary);

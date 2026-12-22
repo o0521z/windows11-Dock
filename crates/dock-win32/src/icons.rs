@@ -179,7 +179,10 @@ fn resolve_executable_wide(executable_path: &str) -> Vec<u16> {
 
 /// Converts a Win32 `HICON` into a premultiplied `IconBitmap` of `size x size`.
 #[cfg(windows)]
-unsafe fn hicon_to_bitmap(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, size: i32) -> Option<IconBitmap> {
+pub(crate) unsafe fn hicon_to_bitmap(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    size: i32,
+) -> Option<IconBitmap> {
     use std::ffi::c_void;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,

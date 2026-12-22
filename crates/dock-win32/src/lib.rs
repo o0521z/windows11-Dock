@@ -13,9 +13,11 @@ pub mod launcher;
 pub mod media;
 pub mod menu;
 pub mod sysinfo;
+pub mod systray;
 pub mod taskbar;
 pub mod thumbnail;
 pub mod tracker;
+pub mod tray_popup;
 pub mod window;
 
 use thiserror::Error;

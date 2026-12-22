@@ -798,9 +798,8 @@ fn send_shell_chord_fast_or_uia(key: u16, target: Option<TaskbarUiaTarget>) {
                     let _lease = crate::taskbar::SHELL_WAKE.lock().unwrap_or_else(|e| e.into_inner());
                     if changed() { return; }
                     unsafe {
-                        use windows::core::{w, PCWSTR};
-                        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
-                        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else { return };
+                        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+                        let Some(tray) = crate::taskbar::find_explorer_tray_wnd() else { return };
                         let _wake = InvisibleTrayWake::acquire(tray);
                         if _wake.was_hidden() { std::thread::sleep(Duration::from_millis(15)); }
                         if changed() { return; }
@@ -830,12 +829,11 @@ pub fn open_start_menu() {
 #[cfg(windows)]
 fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option<TaskbarUiaTarget>) {
     use std::time::Duration;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
     let _lease = crate::taskbar::SHELL_WAKE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+        let primary_tray = crate::taskbar::find_explorer_tray_wnd();
         let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
         if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
             std::thread::sleep(Duration::from_millis(15));
@@ -877,16 +875,14 @@ pub fn trigger_pixpin_screenshot() {
                 use std::path::PathBuf;
                 use std::process::Command;
                 use std::time::Duration;
-                use windows::core::{w, PCWSTR};
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
-                use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
                 // 1. Try invoking PixPin's native tray button directly via zero-flash UIA.
                 let foreground = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
                 let mut triggered = false;
                 {
                     let _lease = crate::taskbar::SHELL_WAKE.lock().unwrap_or_else(|e| e.into_inner());
-                    let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+                    let primary_tray = crate::taskbar::find_explorer_tray_wnd();
                     let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
                     if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
                         std::thread::sleep(Duration::from_millis(20));
@@ -1048,7 +1044,7 @@ pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
                 }
 
                 // 2. Invisibly wake Shell_TrayWnd (alpha=0) so its XAML Island chevron is live with zero flash.
-                let primary_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+                let primary_tray = crate::taskbar::find_explorer_tray_wnd();
                 let wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
                 let was_hidden = wake.as_ref().is_some_and(|w| w.was_hidden());
                 if was_hidden {

@@ -24,15 +24,19 @@ use dock_win32::icons::{extract_app_icon, extract_window_icon};
 use dock_win32::launcher::QuickSearchPopup;
 use dock_win32::media::MediaSessionMonitor;
 use dock_win32::sysinfo::{local_clock_now, SystemSampler};
+use dock_win32::systray::SystemTrayHost;
 use dock_win32::taskbar::{self, TaskbarGuard};
 use dock_win32::thumbnail::DwmThumbnailPreview;
 use dock_win32::tracker::enumerate_user_windows;
+use dock_win32::tray_popup::TrayDrawerPopup;
 use dock_win32::window::{create_dock_window, DockWindowHandle, HitBounds};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use tracing::{info, warn};
 
-const DOCK_SURFACE_HEIGHT: i32 = 164;
+const DOCK_SURFACE_HEIGHT: i32 = 110;
+const WAKE_SURFACE_WIDTH: i32 = 196;
+const WAKE_SURFACE_HEIGHT: i32 = 56;
 const ICON_EXTRACT_SIZE: i32 = 256;
 
 #[cfg(any(windows, test))]
@@ -109,8 +113,19 @@ fn main() {
     let mut sys_sampler = SystemSampler::new();
     let media_monitor = MediaSessionMonitor::start();
 
-    // 3. Install real-time SetWinEventHook watcher and pre-create native popups for 0ms open.
+    // 3. Install real-time SetWinEventHook watcher, native SystemTrayHost, and 0ms popups.
     let watcher = WinEventWatcher::install();
+    let tray_host = SystemTrayHost::start();
+    if tray_host.is_none() {
+        warn!("failed to start built-in SystemTrayHost; tray drawer will fall back to Windows overflow");
+    }
+    let mut tray_drawer = match TrayDrawerPopup::new() {
+        Ok(d) => Some(d),
+        Err(err) => {
+            warn!(%err, "failed to create built-in system tray drawer popup");
+            None
+        }
+    };
     let mut preview = match DwmThumbnailPreview::new() {
         Ok(p) => Some(p),
         Err(err) => {
@@ -178,6 +193,12 @@ fn main() {
 
     let left_models = collect_widget_models(&left_widgets);
     let right_models = collect_widget_models(&right_widgets);
+    let (init_w, init_h) = desired_dock_surface_size(&state, &left_models, &right_models);
+    if window.sync_compact_bounds(init_w, init_h) {
+        if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
+            warn!(%err, "failed to resize swapchain for initial compact dock bounds");
+        }
+    }
     let initial_frame = physics.step_three_zone(
         &left_models,
         state.items.len(),
@@ -224,6 +245,8 @@ fn main() {
     run_event_loop(
         &mut window,
         &watcher,
+        &tray_host,
+        &mut tray_drawer,
         &mut preview,
         &mut launcher,
         &mut appbar,
@@ -241,9 +264,60 @@ fn main() {
         initial_frame,
         &config_path,
     );
+    drop(tray_drawer);
+    drop(tray_host);
     drop(appbar);
     drop(taskbar_guard);
     stop_watchdog(&mut watchdog);
+}
+
+fn desired_dock_surface_size(
+    state: &DockState,
+    left_models: &[WidgetRenderModel],
+    right_models: &[WidgetRenderModel],
+) -> (i32, i32) {
+    if state.is_wake_pill_mode() {
+        return (WAKE_SURFACE_WIDTH, WAKE_SURFACE_HEIGHT);
+    }
+    let dock_cfg = &state.config.dock;
+    let spacing = dock_cfg.icon_spacing;
+    let zone_width = |ws: &[WidgetRenderModel]| -> f32 {
+        if ws.is_empty() {
+            0.0
+        } else {
+            ws.iter().map(|w| w.preferred_width).sum::<f32>()
+                + (ws.len().saturating_sub(1)) as f32 * spacing
+        }
+    };
+    let left_w = zone_width(left_models);
+    let right_w = zone_width(right_models);
+    let item_count = state.items.len();
+    let icons_w = if item_count == 0 {
+        0.0
+    } else {
+        item_count as f32 * dock_cfg.icon_size + (item_count - 1) as f32 * spacing
+    };
+    let div_gap = 18.0_f32;
+    let left_div = if left_w > 0.0 && (icons_w > 0.0 || right_w > 0.0) {
+        div_gap
+    } else {
+        0.0
+    };
+    let right_div = if right_w > 0.0 && icons_w > 0.0 {
+        div_gap
+    } else {
+        0.0
+    };
+    // Keep horizontal window bounds tightly hugging the floating dock capsule + magnification slack.
+    let mag_slack = if item_count > 0 && state.config.magnification.enabled {
+        ((state.config.magnification.max_scale - 1.0).max(0.0) * dock_cfg.icon_size * 2.2)
+            .clamp(36.0, 96.0)
+    } else {
+        28.0
+    };
+    let w = (left_w + left_div + icons_w + right_div + right_w + dock_cfg.padding_x * 2.0 + mag_slack)
+        .ceil() as i32;
+    (w.max(220), DOCK_SURFACE_HEIGHT)
 }
 
 fn effective_appearance(
@@ -420,6 +494,8 @@ fn wake_zone_includes_slide_and_excludes_browser_on_negative_monitor() {
 fn run_event_loop(
     window: &mut DockWindowHandle,
     watcher: &WinEventWatcher,
+    tray_host: &Option<SystemTrayHost>,
+    tray_drawer: &mut Option<TrayDrawerPopup>,
     preview: &mut Option<DwmThumbnailPreview>,
     launcher: &mut Option<QuickSearchPopup>,
     appbar: &mut Option<AppBarReservation>,
@@ -703,7 +779,14 @@ fn run_event_loop(
                             );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
-                                    execute_widget_action(w.on_click(), anchor);
+                                    execute_widget_action(
+                                        w.on_click(),
+                                        anchor,
+                                        window.current_monitor_rect(),
+                                        state.config.appearance.theme.is_dark(),
+                                        tray_host,
+                                        tray_drawer,
+                                    );
                                     needs_redraw = true;
                                     break;
                                 }
@@ -757,7 +840,14 @@ fn run_event_loop(
                             );
                             for w in left_widgets.iter_mut().chain(right_widgets.iter_mut()) {
                                 if w.id() == wid {
-                                    execute_widget_action(w.on_scroll(delta), anchor);
+                                    execute_widget_action(
+                                        w.on_scroll(delta),
+                                        anchor,
+                                        window.current_monitor_rect(),
+                                        state.config.appearance.theme.is_dark(),
+                                        tray_host,
+                                        tray_drawer,
+                                    );
                                     needs_redraw = true;
                                     break;
                                 }
@@ -1064,6 +1154,9 @@ fn run_event_loop(
                 if let Some(guard) = taskbar_guard.as_ref() {
                     let _ = guard.ensure_hidden();
                 }
+                if let Some(host) = tray_host.as_ref() {
+                    host.ensure_topmost();
+                }
                 let open_windows = enumerate_user_windows();
                 if state.apply(DockEvent::WindowsSynced(open_windows)) {
                     warm_icons(state, icons);
@@ -1171,6 +1264,9 @@ fn run_event_loop(
                 if let Some(guard) = taskbar_guard.as_ref() {
                     let _ = guard.ensure_hidden();
                 }
+                if let Some(host) = tray_host.as_ref() {
+                    host.ensure_topmost();
+                }
 
                 // Periodic self-healing window sync so minimized/restored apps never go stale.
                 let open_windows = enumerate_user_windows();
@@ -1208,6 +1304,7 @@ fn run_event_loop(
             // Revalidate after sync, visibility transitions and synthetic pointer leave.
             let valid_preview = !state.is_hidden() && state.drag.is_none()
                 && !launcher.as_ref().is_some_and(|l| l.is_visible())
+                && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
                 && state.hover_preview.as_ref().is_some_and(|hp| {
                     state.hovered_item == Some(hp.item_index)
                         && hp.windows.first().is_some_and(|w| {
@@ -1236,6 +1333,17 @@ fn run_event_loop(
             if needs_redraw {
                 let left_models = collect_widget_models(left_widgets);
                 let right_models = collect_widget_models(right_widgets);
+                let (want_w, want_h) = desired_dock_surface_size(state, &left_models, &right_models);
+                let (old_ox, old_oy) = (window.origin_x, window.origin_y);
+                if window.sync_compact_bounds(want_w, want_h) {
+                    if let Some((px, py)) = &mut state.pointer_pos {
+                        *px -= (window.origin_x - old_ox) as f32;
+                        *py -= (window.origin_y - old_oy) as f32;
+                    }
+                    if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
+                        warn!(%err, "failed to resize swapchain for compact dock bounds");
+                    }
+                }
                 let mag_pointer_x = if state.hovered_widget.is_some() {
                     None
                 } else {
@@ -1298,6 +1406,8 @@ fn run_event_loop(
         let _ = (
             window,
             watcher,
+            tray_host,
+            tray_drawer,
             preview,
             launcher,
             appbar,
@@ -1320,7 +1430,14 @@ fn run_event_loop(
 }
 
 #[cfg(windows)]
-fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i32)) {
+fn execute_widget_action(
+    action: dock_core::WidgetAction,
+    anchor_screen: (i32, i32),
+    monitor: dock_win32::MonitorRect,
+    dark: bool,
+    tray_host: &Option<SystemTrayHost>,
+    tray_drawer: &mut Option<TrayDrawerPopup>,
+) {
     use dock_core::WidgetAction;
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
@@ -1328,13 +1445,37 @@ fn execute_widget_action(action: dock_core::WidgetAction, anchor_screen: (i32, i
         send_media_key, toggle_hidden_tray_overflow, trigger_pixpin_screenshot, MediaKey,
     };
 
+    use dock_win32::systray::{dispatch_tray_click, TrayClickKind};
+
     match action {
         WidgetAction::OpenStartMenu => open_start_menu(),
         WidgetAction::OpenWindowsSearch => open_windows_search(),
         WidgetAction::ToggleTrayOverflow => {
-            toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
+            if let (Some(host), Some(drawer)) = (tray_host.as_ref(), tray_drawer.as_mut()) {
+                let mut entries = host.snapshot_icons();
+                if entries.is_empty() {
+                    host.refresh();
+                    entries = host.snapshot_icons();
+                }
+                drawer.toggle(entries, anchor_screen.0, anchor_screen.1, monitor, dark);
+            } else {
+                toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
+            }
         }
-        WidgetAction::TriggerPixPinScreenshot => trigger_pixpin_screenshot(),
+        WidgetAction::TriggerPixPinScreenshot => {
+            if let Some(host) = tray_host.as_ref() {
+                if let Some(pixpin) = host.find_by_name("pixpin") {
+                    dispatch_tray_click(
+                        &pixpin,
+                        TrayClickKind::LeftClick,
+                        anchor_screen.0,
+                        anchor_screen.1,
+                    );
+                    return;
+                }
+            }
+            trigger_pixpin_screenshot();
+        }
         WidgetAction::OpenInputMethodSwitcher => open_input_method_switcher(),
         WidgetAction::OpenNotificationCenter => open_notification_center(),
         WidgetAction::MediaPlayPause => send_media_key(MediaKey::PlayPause),

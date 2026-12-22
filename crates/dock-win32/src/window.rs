@@ -78,18 +78,32 @@ impl DockWindowHandle {
         self.monitor
     }
 
-    /// Repositions and resizes the dock host window onto another monitor (`FollowCursor` mode).
-    pub fn move_to_monitor(&mut self, monitor: MonitorRect) -> bool {
-        let new_x = monitor.left;
-        if monitor.width <= 0 || monitor.height <= 0 {
+    /// Tightly fits the dock host window around `(desired_width, desired_height)` centered at the
+    /// bottom of the active monitor so screenshot tools (e.g. PixPin) never see a full-screen-wide
+    /// invisible window box across the bottom of the desktop.
+    pub fn sync_compact_bounds(&mut self, desired_width: i32, desired_height: i32) -> bool {
+        if self.monitor.width <= 0 || self.monitor.height <= 0 {
             return false;
         }
-        let Some(new_y) = monitor.top.checked_add(monitor.height)
-            .and_then(|bottom| bottom.checked_sub(self.height)) else {
+        let new_w = desired_width.clamp(120, self.monitor.width);
+        let new_h = desired_height.clamp(40, self.monitor.height);
+        let new_x = self
+            .monitor
+            .left
+            .saturating_add((self.monitor.width - new_w) / 2);
+        let Some(new_y) = self
+            .monitor
+            .top
+            .checked_add(self.monitor.height)
+            .and_then(|bottom| bottom.checked_sub(new_h))
+        else {
             return false;
         };
-        let new_w = monitor.width;
-        if monitor == self.monitor {
+        if new_x == self.origin_x
+            && new_y == self.origin_y
+            && new_w == self.width
+            && new_h == self.height
+        {
             return false;
         }
 
@@ -107,7 +121,7 @@ impl DockWindowHandle {
                 new_x,
                 new_y,
                 new_w,
-                self.height,
+                new_h,
                 SWP_NOACTIVATE,
             )
             .is_err()
@@ -119,6 +133,56 @@ impl DockWindowHandle {
         self.origin_x = new_x;
         self.origin_y = new_y;
         self.width = new_w;
+        self.height = new_h;
+        true
+    }
+
+    /// Repositions and resizes the dock host window onto another monitor (`FollowCursor` mode).
+    pub fn move_to_monitor(&mut self, monitor: MonitorRect) -> bool {
+        if monitor.width <= 0 || monitor.height <= 0 {
+            return false;
+        }
+        if monitor == self.monitor {
+            return false;
+        }
+        let new_w = self.width.clamp(120, monitor.width);
+        let new_h = self.height.clamp(40, monitor.height);
+        let new_x = monitor.left.saturating_add((monitor.width - new_w) / 2);
+        let Some(new_y) = monitor
+            .top
+            .checked_add(monitor.height)
+            .and_then(|bottom| bottom.checked_sub(new_h))
+        else {
+            return false;
+        };
+
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+            };
+            let hwnd = HWND(self.raw_hwnd as *mut c_void);
+            if SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                new_x,
+                new_y,
+                new_w,
+                new_h,
+                SWP_NOACTIVATE,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+
+        self.origin_x = new_x;
+        self.origin_y = new_y;
+        self.width = new_w;
+        self.height = new_h;
         self.monitor = monitor;
         true
     }
