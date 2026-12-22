@@ -54,6 +54,57 @@ pub fn init_platform() {
     }
 }
 
+#[cfg(windows)]
+static CRASH_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Installs a Windows unhandled SEH exception filter that records the exact exception code and
+/// faulting address into `log_path` before termination.
+pub fn install_crash_handler(log_path: std::path::PathBuf) {
+    #[cfg(not(windows))]
+    let _ = log_path;
+
+    #[cfg(windows)]
+    unsafe {
+        use std::io::Write;
+        use windows::Win32::System::Diagnostics::Debug::{
+            SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+        };
+
+        let _ = CRASH_LOG_PATH.set(log_path);
+
+        unsafe extern "system" fn seh_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+            const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+            if let Some(path) = CRASH_LOG_PATH.get() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let (code, addr) = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+                        let rec = &*(*info).ExceptionRecord;
+                        (rec.ExceptionCode.0 as u32, rec.ExceptionAddress as usize)
+                    } else {
+                        (0, 0)
+                    };
+                    let _ = writeln!(
+                        f,
+                        "[SEH] version={} exception=0x{:08X} addr=0x{:016X}",
+                        env!("CARGO_PKG_VERSION"),
+                        code,
+                        addr
+                    );
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        let _ = SetUnhandledExceptionFilter(Some(seh_filter));
+    }
+}
+
 /// Launches an application executable or activates its existing window.
 pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Result<(), Win32Error> {
     #[cfg(windows)]

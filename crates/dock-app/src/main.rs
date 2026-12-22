@@ -80,6 +80,13 @@ fn main() {
     dock_win32::init_platform();
 
     let config_path = resolve_config_path();
+    let crash_log_path = config_path
+        .parent()
+        .map(|d| d.join("crash.log"))
+        .unwrap_or_else(|| PathBuf::from("crash.log"));
+    install_panic_logger(crash_log_path.clone());
+    dock_win32::install_crash_handler(crash_log_path);
+
     let config = DockConfig::load_or_default(&config_path);
     info!(
         path = %config_path.display(),
@@ -270,31 +277,33 @@ fn main() {
         "Windows 11 Dock initialized"
     );
 
-    run_event_loop(
-        &mut window,
-        &watcher,
-        &tray_host,
-        &mut tray_drawer,
-        &mut clock_popup,
-        &mut ime_popup,
-        &mut tooltip_popup,
-        &mut preview,
-        &mut launcher,
-        &mut appbar,
-        &mut backdrop,
-        &media_monitor,
-        &mut watchdog,
-        &mut taskbar_guard,
-        &mut sys_sampler,
-        &mut state,
-        &mut icons,
-        &mut physics,
-        &mut left_widgets,
-        &mut right_widgets,
-        &mut *renderer,
-        initial_frame,
-        &config_path,
-    );
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_event_loop(
+            &mut window,
+            &watcher,
+            &tray_host,
+            &mut tray_drawer,
+            &mut clock_popup,
+            &mut ime_popup,
+            &mut tooltip_popup,
+            &mut preview,
+            &mut launcher,
+            &mut appbar,
+            &mut backdrop,
+            &media_monitor,
+            &mut watchdog,
+            &mut taskbar_guard,
+            &mut sys_sampler,
+            &mut state,
+            &mut icons,
+            &mut physics,
+            &mut left_widgets,
+            &mut right_widgets,
+            &mut *renderer,
+            initial_frame,
+            &config_path,
+        );
+    }));
     drop(tooltip_popup);
     drop(ime_popup);
     drop(clock_popup);
@@ -667,12 +676,14 @@ fn run_event_loop(
             let dock = window.raw_hwnd;
             let _ = std::thread::Builder::new()
                 .name("dock-ime".into())
-                .spawn(move || loop {
+                .spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                     let label = dock_win32::sysinfo::current_input_method_label(dock);
                     if ime_tx.send(label).is_err() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(500));
+                    }));
                 });
         }
 
@@ -680,7 +691,9 @@ fn run_event_loop(
         let _ = std::thread::Builder::new()
             .name("dock-spotlight-index".into())
             .spawn(move || {
-                let _ = index_tx.send(scan_spotlight_index());
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = index_tx.send(scan_spotlight_index());
+                }));
             });
         let mut spotlight_index = SearchIndex::default();
         let mut current_search_query = String::new();
@@ -2173,6 +2186,30 @@ fn sync_dwm_preview(
         }
     }
     preview.hide();
+}
+
+fn install_panic_logger(path: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("<unnamed>");
+            let _ = writeln!(
+                f,
+                "[PANIC] version={} thread={} {}",
+                env!("CARGO_PKG_VERSION"),
+                tname,
+                info
+            );
+        }
+    }));
 }
 
 fn resolve_config_path() -> PathBuf {

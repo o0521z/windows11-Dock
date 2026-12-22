@@ -226,7 +226,7 @@ pub(crate) unsafe fn hicon_to_bitmap(
     };
     use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
-    let dim = size.clamp(32, 256);
+    let dim = size.clamp(16, 256);
     let byte_len = (dim as usize).checked_mul(dim as usize)?.checked_mul(4)?;
 
     let bmi = BITMAPINFO {

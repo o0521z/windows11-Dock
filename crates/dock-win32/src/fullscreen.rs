@@ -6,14 +6,15 @@ pub fn is_fullscreen_app_active() -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::UI::Shell::{
-            SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-            QUNS_RUNNING_D3D_FULL_SCREEN,
+            SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
         };
 
+        // Never treat `QUNS_BUSY` as exclusive fullscreen: Windows reports `QUNS_BUSY` for
+        // virtual-display streaming clients, screen recorders (PixPin), and desktop overlays.
         match SHQueryUserNotificationState() {
             Ok(state) => matches!(
                 state,
-                QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE
+                QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
             ),
             Err(_) => false,
         }
@@ -59,6 +60,11 @@ pub fn is_foreground_maximized(dock_raw_hwnd: usize, dock_monitor: crate::Monito
                     | "Windows11DockHostWindow"
                     | "Windows11DockAcrylicBackdrop"
                     | "Windows11DockQuickSearch"
+                    | "Windows11DockSpotlight"
+                    | "Windows11DockTrayDrawer"
+                    | "Windows11DockClockPopup"
+                    | "Windows11DockImeSwitcherPopup"
+                    | "Windows11DockDockTooltipPopup"
                     | "Windows11DockPreviewPopup"
             ) {
                 return false;
