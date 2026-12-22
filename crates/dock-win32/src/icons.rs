@@ -227,7 +227,7 @@ pub(crate) unsafe fn hicon_to_bitmap(
     let drawn = DrawIconEx(hdc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
     let _ = SelectObject(hdc, old);
 
-    let result = if drawn {
+    let result = if drawn && windows::Win32::Graphics::Gdi::GdiFlush().as_bool() {
         let pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec();
         IconBitmap::from_straight_bgra(dim as u32, dim as u32, pixels)
     } else {

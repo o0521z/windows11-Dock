@@ -417,7 +417,6 @@ fn send_win_chord(key_vk: u16) -> bool {
 enum TaskbarUiaTarget {
     Start,
     Search,
-    HiddenTrayOverflow,
     PixPin,
     InputIndicator,
     NotificationCenter,
@@ -431,8 +430,6 @@ impl TaskbarUiaTarget {
         match self {
             Self::Start if id == "StartButton" => 2,
             Self::Search if matches!(id, "SearchButton" | "SearchBox") => 2,
-            Self::HiddenTrayOverflow if matches!(id,
-                "OverflowButton" | "SystemTray.ShowHiddenIconsButton" | "1502") => 2,
             Self::PixPin if matches!(id, "" | "SystemTrayIcon")
                 && matches!(label.lines().next(), Some("pixpin" | "pixpin 截图" | "pixpin screenshot")) => 2,
             Self::InputIndicator if matches!(id,
@@ -441,10 +438,6 @@ impl TaskbarUiaTarget {
                 "ClockButton" | "NotificationCenterButton" | "SystemTray.ClockButton") => 2,
             Self::Start if id.is_empty() && matches!(label.as_str(), "开始" | "開始" | "start") => 1,
             Self::Search if id.is_empty() && matches!(label.as_str(), "搜索" | "搜尋" | "search") => 1,
-            Self::HiddenTrayOverflow if matches!(id, "" | "SystemTrayIcon")
-                && matches!(label.as_str(), "显示隐藏的图标" | "显示隐藏图标" | "顯示隱藏的圖示"
-                    | "顯示隱藏圖示" | "show hidden icons" | "hidden icons menu"
-                    | "隐藏的图标菜单" | "隱藏的圖示功能表") => 1,
             Self::InputIndicator if matches!(id, "" | "SystemTrayIcon")
                 && (label.contains("输入指示器")
                     || label.contains("輸入指示器")
@@ -465,10 +458,6 @@ impl TaskbarUiaTarget {
 #[test]
 fn shell_targets_reject_unrelated_tray_apps() {
     use TaskbarUiaTarget::*;
-    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "Hidden VPN"), 0);
-    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "Search"), 0);
-    assert_eq!(HiddenTrayOverflow.rank("SystemTrayIcon", "显示隐藏的图标"), 1);
-    assert_eq!(HiddenTrayOverflow.rank("OverflowButton", ""), 2);
     assert_eq!(PixPin.rank("SystemTrayIcon", "NotPixPin"), 0);
     assert_eq!(PixPin.rank("SystemTrayIcon", "PixPin Helper"), 0);
     assert_eq!(PixPin.rank("StartButton", "PixPin"), 0);
@@ -974,157 +963,6 @@ pub fn open_input_method_switcher() {
 pub fn open_notification_center() {
     #[cfg(windows)]
     send_shell_chord_fast_or_uia(b'N' as u16, Some(TaskbarUiaTarget::NotificationCenter));
-}
-
-/// Toggles Windows 11's native Hidden System Tray Icons overflow flyout
-/// (`TopLevelWindowForOverflowXamlIsland`) positioned cleanly above `(anchor_screen_x, anchor_screen_y)`.
-/// Wakes `Shell_TrayWnd` at 0% opacity (zero visual taskbar flash) and invokes the chevron via UIA.
-pub fn toggle_hidden_tray_overflow(anchor_screen_x: i32, anchor_screen_y: i32) {
-    #[cfg(windows)]
-    {
-        SHELL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::thread::Builder::new()
-            .name("dock-tray-overflow".into())
-            .spawn(move || unsafe {
-                use std::time::Duration;
-                use windows::core::{w, PCWSTR};
-                use windows::Win32::Foundation::{HWND, RECT};
-                use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    FindWindowW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
-                    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST,
-                    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
-                };
-
-                let _lease = crate::taskbar::SHELL_WAKE.lock().unwrap_or_else(|e| e.into_inner());
-                let overflow_class = w!("TopLevelWindowForOverflowXamlIsland");
-
-                let position_overflow = |overflow: HWND| {
-                    let mut rc = RECT::default();
-                    if GetWindowRect(overflow, &mut rc).is_ok() {
-                        let w = rc.right.saturating_sub(rc.left).max(120);
-                        let h = rc.bottom.saturating_sub(rc.top).max(80);
-                        let mut left = anchor_screen_x.saturating_sub(w / 2);
-                        let mut top = anchor_screen_y.saturating_sub(h).saturating_sub(38);
-                        for m in enumerate_monitors() {
-                            let right = m.left.saturating_add(m.width);
-                            let bottom = m.top.saturating_add(m.height);
-                            if (m.left..right).contains(&anchor_screen_x)
-                                && (m.top..bottom).contains(&anchor_screen_y)
-                            {
-                                left = left.clamp(m.left, right.saturating_sub(w).max(m.left));
-                                top = top.clamp(m.top, bottom.saturating_sub(h).max(m.top));
-                                break;
-                            }
-                        }
-                        let _ = SetWindowPos(
-                            overflow,
-                            Some(HWND_TOPMOST),
-                            left,
-                            top,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    }
-                    if IsWindowVisible(overflow).as_bool() {
-                        let _ = SetForegroundWindow(overflow);
-                    }
-                };
-
-                // 1. If the overflow popup already exists and is visible, close it cleanly.
-                //    If it exists while hidden, pre-position it above our Dock so it never
-                //    flashes in the bottom-right corner on show!
-                if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                    if IsWindowVisible(overflow).as_bool() {
-                        let _ = ShowWindow(overflow, SW_HIDE);
-                        return;
-                    }
-                    position_overflow(overflow);
-                }
-
-                // 2. Invisibly wake Shell_TrayWnd (alpha=0) so its XAML Island chevron is live with zero flash.
-                let primary_tray = crate::taskbar::find_explorer_tray_wnd();
-                let wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
-                let was_hidden = wake.as_ref().is_some_and(|w| w.was_hidden());
-                if was_hidden {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-
-                // 3. Primary strategy: invoke the hidden-icons chevron directly via UI Automation.
-                let mut invoked = primary_tray
-                    .map(|h| invoke_shell_tray_button(h, TaskbarUiaTarget::HiddenTrayOverflow))
-                    .unwrap_or(false);
-
-                // 4. Fallback strategy: focus invisible tray and send extended Win+B -> Space.
-                if !invoked {
-                    if let Some(tray_hwnd) = primary_tray {
-                        let _ = SetForegroundWindow(tray_hwnd);
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    let sent = send_win_chord(b'B' as u16);
-                    std::thread::sleep(Duration::from_millis(50));
-                    // Never send a stray Space to an app if Explorer did not take focus.
-                    if sent
-                        && primary_tray == Some(GetForegroundWindow())
-                        && send_vk(VK_SPACE.0, false, false)
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                        invoked = send_vk(VK_SPACE.0, true, false);
-                    }
-                }
-
-                // 5. High-frequency 5ms poll so TopLevelWindowForOverflowXamlIsland is moved above
-                //    our Dock BEFORE the next 60Hz DWM frame can paint it in the bottom-right corner!
-                let mut opened = false;
-                if invoked {
-                    for _ in 0..60 {
-                        if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                            if IsWindowVisible(overflow).as_bool() {
-                                position_overflow(overflow);
-                                opened = true;
-                                break;
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-
-                // 6. Last-resort fallback: if TopLevelWindowForOverflowXamlIsland exists but stayed hidden,
-                //    kickstart it with ShowWindowAsync and position it cleanly above our Dock.
-                if !opened {
-                    if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                        position_overflow(overflow);
-                        let _ = ShowWindowAsync(overflow, SW_SHOW);
-                        std::thread::sleep(Duration::from_millis(25));
-                        opened = IsWindowVisible(overflow).as_bool();
-                        if opened {
-                            position_overflow(overflow);
-                        }
-                    }
-                }
-
-                // 7. Re-hide native Shell_TrayWnd (still at alpha=0) while preserving the open overflow flyout.
-                if was_hidden {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                drop(wake);
-                if was_hidden && opened {
-                    if let Ok(overflow) = FindWindowW(overflow_class, PCWSTR::null()) {
-                        if !IsWindowVisible(overflow).as_bool() {
-                            position_overflow(overflow);
-                            let _ = ShowWindow(overflow, SW_SHOW);
-                            position_overflow(overflow);
-                        }
-                    }
-                }
-            });
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = (anchor_screen_x, anchor_screen_y);
-    }
 }
 
 /// Returns the monitor bounds currently containing the mouse cursor (for `MultiMonitorMode::FollowCursor`).

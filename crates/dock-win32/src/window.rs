@@ -44,6 +44,25 @@ impl HitBounds {
     }
 }
 
+fn compact_rect(m: MonitorRect, width: i32, height: i32) -> Option<(i32,i32,i32,i32)> {
+    if m.width <= 0 || m.height <= 0 { return None; }
+    let w = width.max(120).min(m.width);
+    let h = height.max(40).min(m.height);
+    m.left.checked_add(m.width)?;
+    let x = m.left.checked_add((m.width-w)/2)?;
+    let y = m.top.checked_add(m.height)?.checked_sub(h)?;
+    Some((x,y,w,h))
+}
+
+#[test]
+fn compact_rect_centers_and_clamps() {
+    let m = MonitorRect {left:-1920,top:-1080,width:1920,height:1080};
+    assert_eq!(compact_rect(m,450,110),Some((-1185,-110,450,110)));
+    assert_eq!(compact_rect(m,196,56),Some((-1058,-56,196,56)));
+    assert_eq!(compact_rect(MonitorRect{width:90,height:30,..m},196,56),Some((-1920,-1080,90,30)));
+    assert_eq!(compact_rect(MonitorRect{top:i32::MAX,..m},196,56),None);
+}
+
 /// Handle to the native dock host window and its safe event stream.
 pub struct DockWindowHandle {
     pub raw_hwnd: usize,
@@ -71,7 +90,7 @@ impl DockWindowHandle {
     }
 
     pub fn monitor_bottom_y(&self) -> i32 {
-        self.origin_y + self.height
+        self.origin_y.saturating_add(self.height)
     }
 
     pub fn current_monitor_rect(&self) -> MonitorRect {
@@ -82,21 +101,7 @@ impl DockWindowHandle {
     /// bottom of the active monitor so screenshot tools (e.g. PixPin) never see a full-screen-wide
     /// invisible window box across the bottom of the desktop.
     pub fn sync_compact_bounds(&mut self, desired_width: i32, desired_height: i32) -> bool {
-        if self.monitor.width <= 0 || self.monitor.height <= 0 {
-            return false;
-        }
-        let new_w = desired_width.clamp(120, self.monitor.width);
-        let new_h = desired_height.clamp(40, self.monitor.height);
-        let new_x = self
-            .monitor
-            .left
-            .saturating_add((self.monitor.width - new_w) / 2);
-        let Some(new_y) = self
-            .monitor
-            .top
-            .checked_add(self.monitor.height)
-            .and_then(|bottom| bottom.checked_sub(new_h))
-        else {
+        let Some((new_x,new_y,new_w,new_h))=compact_rect(self.monitor,desired_width,desired_height) else {
             return false;
         };
         if new_x == self.origin_x
@@ -145,14 +150,7 @@ impl DockWindowHandle {
         if monitor == self.monitor {
             return false;
         }
-        let new_w = self.width.clamp(120, monitor.width);
-        let new_h = self.height.clamp(40, monitor.height);
-        let new_x = monitor.left.saturating_add((monitor.width - new_w) / 2);
-        let Some(new_y) = monitor
-            .top
-            .checked_add(monitor.height)
-            .and_then(|bottom| bottom.checked_sub(new_h))
-        else {
+        let Some((new_x,new_y,new_w,new_h))=compact_rect(monitor,self.width,self.height) else {
             return false;
         };
 
@@ -261,9 +259,8 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
     let (tx, rx) = mpsc::channel();
     let hit_bounds = Arc::new(Mutex::new(HitBounds::default()));
     let monitor = primary_monitor_rect();
-    let origin_x = monitor.left;
-    let origin_y = monitor.top + monitor.height - surface_height;
-    let width = monitor.width;
+    let (origin_x, origin_y, width, surface_height) = compact_rect(monitor,450,surface_height)
+        .ok_or_else(|| Win32Error::Api("invalid primary monitor bounds".into()))?;
 
     #[cfg(windows)]
     unsafe {
@@ -515,7 +512,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             tracing::warn!(%err, "global hotkey unavailable");
         }
 
-        // Keep the full-width transparent host surface strictly borderless (no 1px DWM top line).
+        // Keep the compact transparent host surface strictly borderless (no 1px DWM top line).
         // Rounded corners and frosted Acrylic blur belong exclusively to DockBackdropWindow + Direct2D.
         let corner_pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(

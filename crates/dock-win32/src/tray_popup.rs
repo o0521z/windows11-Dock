@@ -3,15 +3,19 @@
 //! Completely replaces Windows 11's `TopLevelWindowForOverflowXamlIsland` so clicking `▲`
 //! opens instantaneously right above our Dock with **zero bottom-right screen flash**.
 
-use crate::systray::{dispatch_tray_click, TrayClickKind, TrayIconEntry};
+use crate::systray::TrayIconEntry;
+#[cfg(windows)]
+use crate::systray::{dispatch_tray_click, TrayClickKind};
 use crate::{MonitorRect, Win32Error};
+#[cfg(windows)]
+use std::{cell::RefCell, rc::Rc};
 
 /// Built-in native grid popup displaying all active system tray icons captured by `SystemTrayHost`.
 pub struct TrayDrawerPopup {
     #[cfg(windows)]
     hwnd: usize,
     #[cfg(windows)]
-    state_ptr: usize,
+    state: Rc<RefCell<DrawerState>>,
     visible: bool,
 }
 
@@ -21,15 +25,17 @@ impl TrayDrawerPopup {
         unsafe {
             use std::ffi::c_void;
             use windows::core::{w, PCWSTR};
-            use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+            use windows::Win32::Foundation::{
+                COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+            };
             use windows::Win32::Graphics::Dwm::{
                 DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
                 DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             };
             use windows::Win32::Graphics::Gdi::{
-                BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-                DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject,
-                SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+                BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
+                DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
+                SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
                 DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
                 DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
                 TRANSPARENT,
@@ -41,10 +47,11 @@ impl TrayDrawerPopup {
             };
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-                RegisterClassW, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-                GWLP_USERDATA, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-                WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-                WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                KillTimer, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS,
+                CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+                WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             };
 
             let module = GetModuleHandleW(PCWSTR::null())
@@ -57,92 +64,115 @@ impl TrayDrawerPopup {
                 wparam: WPARAM,
                 lparam: LPARAM,
             ) -> LRESULT {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DrawerState;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DrawerState>;
                 if !ptr.is_null() {
-                    let st = &mut *ptr;
+                    if msg == WM_NCDESTROY {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        drop(Rc::from_raw(ptr));
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    // Window messages can nest during ShowWindow, BeginPaint or callbacks.
+                    Rc::increment_strong_count(ptr);
+                    let state = Rc::from_raw(ptr);
+                    let hide = || {
+                        let _ = KillTimer(Some(hwnd), 1);
+                        state.borrow_mut().reset();
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    };
+                    let point = || {
+                        let x = lparam.0 as i16 as i32;
+                        let y = (lparam.0 >> 16) as i16 as i32;
+                        (x, y)
+                    };
                     match msg {
                         WM_ERASEBKGND => return LRESULT(1),
-                        WM_ACTIVATE => {
-                            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                st.visible = false;
-                                st.hovered = None;
+                        WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE => {
+                            hide();
+                            return LRESULT(0);
+                        }
+                        WM_CLOSE | WM_KEYDOWN => {
+                            if msg == WM_CLOSE || wparam.0 as u16 == VK_ESCAPE.0 {
+                                hide();
                             }
                             return LRESULT(0);
                         }
-                        WM_KEYDOWN => {
-                            if wparam.0 as u16 == VK_ESCAPE.0 {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                st.visible = false;
-                                st.hovered = None;
+                        WM_MOUSEWHEEL => {
+                            let mut st = state.borrow_mut();
+                            let step = st.capacity;
+                            if (wparam.0 >> 16) as i16 > 0 {
+                                st.offset = st.offset.saturating_sub(step);
+                            } else if st.offset + step < st.icons.len() {
+                                st.offset += step;
                             }
+                            st.hovered = None;
+                            st.pending = None;
+                            drop(st);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
                             return LRESULT(0);
                         }
-                        WM_MOUSEMOVE => {
-                            if !st.tracking_leave {
+                        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                            if msg == WM_MOUSEMOVE && !state.borrow().tracking_leave {
                                 let mut tme = TRACKMOUSEEVENT {
                                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                                     dwFlags: TME_LEAVE,
                                     hwndTrack: hwnd,
                                     dwHoverTime: 0,
                                 };
-                                if TrackMouseEvent(&mut tme).is_ok() {
-                                    st.tracking_leave = true;
-                                }
+                                let tracked = TrackMouseEvent(&mut tme).is_ok();
+                                state.borrow_mut().tracking_leave = tracked;
                             }
-                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                            let next = st.hit_test(x, y);
+                            let (x, y) = point();
+                            let mut st = state.borrow_mut();
+                            let next = if msg == WM_MOUSELEAVE {
+                                st.tracking_leave = false;
+                                None
+                            } else {
+                                st.hit_test(x, y)
+                            };
                             if st.hovered != next {
                                 st.hovered = next;
+                                drop(st);
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                             return LRESULT(0);
                         }
-                        WM_MOUSELEAVE => {
-                            st.tracking_leave = false;
-                            if st.hovered.take().is_some() {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
-                            return LRESULT(0);
-                        }
-                        WM_LBUTTONUP => {
-                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                            if let Some(idx) = st.hit_test(x, y) {
-                                if let Some(icon) = st.icons.get(idx).cloned() {
-                                    let (sx, sy) = client_to_screen(hwnd, x, y);
-                                    let _ = ShowWindow(hwnd, SW_HIDE);
-                                    st.visible = false;
-                                    dispatch_tray_click(&icon, TrayClickKind::LeftClick, sx, sy);
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_TIMER => {
+                            let (icon, kind, sx, sy) = if msg == WM_TIMER {
+                                if wparam.0 != 1 {
+                                    return LRESULT(0);
                                 }
+                                let _ = KillTimer(Some(hwnd), 1);
+                                let Some((icon, x, y)) = state.borrow_mut().pending.take() else {
+                                    return LRESULT(0);
+                                };
+                                (icon, TrayClickKind::LeftClick, x, y)
+                            } else {
+                                let (x, y) = point();
+                                let icon = {
+                                    let st = state.borrow();
+                                    st.hit_test(x, y).and_then(|i| st.page().get(i)).cloned()
+                                };
+                                let Some(icon) = icon else { return LRESULT(0) };
+                                let (sx, sy) = client_to_screen(hwnd, x, y);
+                                let kind = match msg {
+                                    WM_LBUTTONUP => {
+                                        let delay=windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime();
+                                        if SetTimer(Some(hwnd), 1, delay, None) != 0 {
+                                            state.borrow_mut().pending = Some((icon, sx, sy));
+                                            return LRESULT(0);
+                                        }
+                                        TrayClickKind::LeftClick
+                                    }
+                                    WM_LBUTTONDBLCLK => TrayClickKind::DoubleClick,
+                                    _ => TrayClickKind::RightClick,
+                                };
+                                (icon, kind, sx, sy)
+                            };
+                            if crate::window_matches_process(icon.hwnd, icon.owner_pid) {
+                                let _=windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(icon.owner_pid);
                             }
-                            return LRESULT(0);
-                        }
-                        WM_LBUTTONDBLCLK => {
-                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                            if let Some(idx) = st.hit_test(x, y) {
-                                if let Some(icon) = st.icons.get(idx).cloned() {
-                                    let (sx, sy) = client_to_screen(hwnd, x, y);
-                                    let _ = ShowWindow(hwnd, SW_HIDE);
-                                    st.visible = false;
-                                    dispatch_tray_click(&icon, TrayClickKind::DoubleClick, sx, sy);
-                                }
-                            }
-                            return LRESULT(0);
-                        }
-                        WM_RBUTTONUP => {
-                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                            if let Some(idx) = st.hit_test(x, y) {
-                                if let Some(icon) = st.icons.get(idx).cloned() {
-                                    let (sx, sy) = client_to_screen(hwnd, x, y);
-                                    let _ = ShowWindow(hwnd, SW_HIDE);
-                                    st.visible = false;
-                                    dispatch_tray_click(&icon, TrayClickKind::RightClick, sx, sy);
-                                }
-                            }
+                            hide();
+                            dispatch_tray_click(&icon, kind, sx, sy);
                             return LRESULT(0);
                         }
                         WM_PAINT => {
@@ -150,8 +180,16 @@ impl TrayDrawerPopup {
                             let hdc = BeginPaint(hwnd, &mut ps);
                             let mut rc = RECT::default();
                             let _ = GetClientRect(hwnd, &mut rc);
-                            let w = (rc.right - rc.left).max(1);
-                            let h = (rc.bottom - rc.top).max(1);
+                            let snapshot = state.borrow().clone();
+                            let st = &snapshot;
+                            let (w, h) = st.logical;
+                            if !(1..=1024).contains(&w)
+                                || !(1..=4096).contains(&h)
+                                || hdc.is_invalid()
+                            {
+                                let _ = EndPaint(hwnd, &ps);
+                                return LRESULT(0);
+                            }
 
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.is_invalid() {
@@ -178,6 +216,11 @@ impl TrayDrawerPopup {
                                 ) {
                                     if !bits.is_null() {
                                         let old_bm = SelectObject(mem_dc, HGDIOBJ(hbm.0));
+                                        std::ptr::write_bytes(
+                                            bits as *mut u8,
+                                            0,
+                                            (w * h * 4) as usize,
+                                        );
                                         let pixels = std::slice::from_raw_parts_mut(
                                             bits as *mut u8,
                                             (w as usize) * (h as usize) * 4,
@@ -223,11 +266,14 @@ impl TrayDrawerPopup {
                                                 mem_dc,
                                                 &mut msg_u16,
                                                 &mut text_rc,
-                                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                                DT_CENTER
+                                                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX
+                                                    | DT_VCENTER
+                                                    | DT_SINGLELINE,
                                             );
                                         } else {
                                             // Draw fallback initials for any icon without a bitmap.
-                                            for (idx, icon) in st.icons.iter().enumerate() {
+                                            for (idx, icon) in st.page().iter().enumerate() {
                                                 if icon.icon.is_none() {
                                                     let (cx, cy) = cell_origin(idx);
                                                     let ch = icon
@@ -248,14 +294,14 @@ impl TrayDrawerPopup {
                                                         mem_dc,
                                                         &mut u16s,
                                                         &mut cell_rc,
-                                                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                                        DT_CENTER | windows::Win32::Graphics::Gdi::DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
                                                     );
                                                 }
                                             }
                                             // Footer tooltip for hovered tray app.
                                             let footer = st
                                                 .hovered
-                                                .and_then(|i| st.icons.get(i))
+                                                .and_then(|i| st.page().get(i))
                                                 .map(|it| {
                                                     if it.tooltip.is_empty() {
                                                         "托盘应用"
@@ -263,7 +309,11 @@ impl TrayDrawerPopup {
                                                         it.tooltip.as_str()
                                                     }
                                                 })
-                                                .unwrap_or("左键打开 · 右键菜单");
+                                                .unwrap_or(if st.icons.len() > st.capacity {
+                                                    "滚轮翻页 · 右键菜单"
+                                                } else {
+                                                    "左键打开 · 右键菜单"
+                                                });
                                             let mut footer_u16: Vec<u16> =
                                                 footer.encode_utf16().collect();
                                             let mut footer_rc = RECT {
@@ -277,6 +327,7 @@ impl TrayDrawerPopup {
                                                 &mut footer_u16,
                                                 &mut footer_rc,
                                                 DT_CENTER
+                                                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX
                                                     | DT_VCENTER
                                                     | DT_SINGLELINE
                                                     | DT_END_ELLIPSIS,
@@ -285,7 +336,40 @@ impl TrayDrawerPopup {
 
                                         let _ = SelectObject(mem_dc, old_font);
                                         let _ = DeleteObject(HGDIOBJ(font.0));
-                                        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                                        // GDI text may clear alpha. Keep glyphs and icons opaque,
+                                        // and expose DWM only through the plain background.
+                                        if st.acrylic
+                                            && windows::Win32::Graphics::Gdi::GdiFlush().as_bool()
+                                        {
+                                            let data = std::slice::from_raw_parts_mut(
+                                                bits.cast::<u8>(),
+                                                (w * h * 4) as usize,
+                                            );
+                                            let bg = [data[0], data[1], data[2]];
+                                            for pixel in data.chunks_exact_mut(4) {
+                                                if pixel[..3] == bg {
+                                                    for c in &mut pixel[..3] {
+                                                        *c = (*c as u16 * 144 / 255) as u8;
+                                                    }
+                                                    pixel[3] = 144;
+                                                } else {
+                                                    pixel[3] = 255;
+                                                }
+                                            }
+                                        }
+                                        let _ = StretchBlt(
+                                            hdc,
+                                            0,
+                                            0,
+                                            rc.right,
+                                            rc.bottom,
+                                            Some(mem_dc),
+                                            0,
+                                            0,
+                                            w,
+                                            h,
+                                            SRCCOPY,
+                                        );
                                         let _ = SelectObject(mem_dc, old_bm);
                                     }
                                     let _ = DeleteObject(HGDIOBJ(hbm.0));
@@ -294,11 +378,6 @@ impl TrayDrawerPopup {
                             }
 
                             let _ = EndPaint(hwnd, &ps);
-                            return LRESULT(0);
-                        }
-                        WM_DESTROY => {
-                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                            drop(Box::from_raw(ptr));
                             return LRESULT(0);
                         }
                         _ => {}
@@ -332,10 +411,11 @@ impl TrayDrawerPopup {
             )
             .map_err(|e| Win32Error::Api(format!("CreateWindowExW tray drawer: {e}")))?;
 
-            let st = Box::into_raw(Box::new(DrawerState::default()));
+            let state = Rc::new(RefCell::new(DrawerState::default()));
+            let st = Rc::into_raw(state.clone());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as isize);
             if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != st as isize {
-                drop(Box::from_raw(st));
+                drop(Rc::from_raw(st));
                 let _ = DestroyWindow(hwnd);
                 return Err(Win32Error::Api("failed to attach tray drawer state".into()));
             }
@@ -356,12 +436,22 @@ impl TrayDrawerPopup {
             );
             // Windows 11 Transient Acrylic backdrop (DWMSBT_TRANSIENTWINDOW = 3)
             let backdrop: u32 = 3;
-            let _ = DwmSetWindowAttribute(
+            let supported = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
                 &backdrop as *const u32 as *const c_void,
                 std::mem::size_of::<u32>() as u32,
             );
+            let margins = windows::Win32::UI::Controls::MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let acrylic = supported.is_ok()
+                && windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins)
+                    .is_ok();
+            state.borrow_mut().acrylic = acrylic;
             let border: u32 = 0x004A4D56;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -372,7 +462,7 @@ impl TrayDrawerPopup {
 
             Ok(Self {
                 hwnd: hwnd.0 as usize,
-                state_ptr: st as usize,
+                state,
                 visible: false,
             })
         }
@@ -404,11 +494,27 @@ impl TrayDrawerPopup {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
             let _ = ShowWindow(HWND(self.hwnd as *mut c_void), SW_HIDE);
-            let st = &mut *(self.state_ptr as *mut DrawerState);
-            st.visible = false;
-            st.hovered = None;
+            self.state.borrow_mut().reset();
         }
         self.visible = false;
+    }
+
+    #[cfg(windows)]
+    pub fn refresh(&mut self, icons: Vec<TrayIconEntry>) {
+        if !self.is_visible() {
+            return;
+        }
+        let (x, y, m, dark) = {
+            let st = self.state.borrow();
+            if st.icons == icons {
+                return;
+            }
+            let Some((x, y, m)) = st.anchor else {
+                return;
+            };
+            (x, y, m, st.dark)
+        };
+        self.present(icons, x, y, m, dark);
     }
 
     /// Shows (or toggles off if already open) the built-in system tray icon drawer anchored
@@ -425,7 +531,18 @@ impl TrayDrawerPopup {
             self.hide();
             return;
         }
+        self.present(icons, anchor_x, anchor_y, monitor, dark);
+    }
 
+    fn present(
+        &mut self,
+        mut icons: Vec<TrayIconEntry>,
+        anchor_x: i32,
+        anchor_y: i32,
+        monitor: MonitorRect,
+        dark: bool,
+    ) {
+        icons.truncate(512);
         #[cfg(windows)]
         unsafe {
             use std::ffi::c_void;
@@ -438,19 +555,64 @@ impl TrayDrawerPopup {
                 SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SW_SHOW,
             };
 
-            let (w, h) = drawer_dimensions(icons.len());
-            let mut left = anchor_x.saturating_sub(w / 2);
-            let mut top = anchor_y.saturating_sub(h).saturating_sub(14);
-            let right = monitor.left.saturating_add(monitor.width);
-            let bottom = monitor.top.saturating_add(monitor.height);
-            left = left.clamp(monitor.left + 8, right.saturating_sub(w + 8).max(monitor.left));
-            top = top.clamp(monitor.top + 8, bottom.saturating_sub(h + 8).max(monitor.top));
-
-            let st = &mut *(self.state_ptr as *mut DrawerState);
-            st.icons = icons;
-            st.dark = dark;
-            st.hovered = None;
-            st.visible = true;
+            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let mon = MonitorFromPoint(
+                windows::Win32::Foundation::POINT {
+                    x: anchor_x,
+                    y: anchor_y,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let (mut dpi, mut dy) = (96, 96);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+            let scale = dpi.clamp(96, 480) as f32 / 96.;
+            let available = anchor_y
+                .saturating_sub(monitor.top)
+                .saturating_sub(22)
+                .max(1);
+            let rows = (((available as f32 / scale) as i32 - 40) / 46).clamp(1, 40) as usize;
+            let capacity = rows * COLS as usize;
+            let logical = drawer_dimensions(icons.len().min(capacity));
+            let (left, w) = axis(
+                monitor.left,
+                monitor.width,
+                anchor_x,
+                (logical.0 as f32 * scale).round() as i32,
+                true,
+            );
+            let (top, h) = axis(
+                monitor.top,
+                monitor.height,
+                anchor_y.saturating_sub(14),
+                (logical.1 as f32 * scale).round() as i32,
+                false,
+            );
+            let showing = self.is_visible();
+            {
+                let mut st = self.state.borrow_mut();
+                if !showing {
+                    st.reset();
+                    st.offset = 0;
+                }
+                if st.offset >= icons.len() {
+                    st.offset = 0;
+                }
+                if st.pending.as_ref().is_some_and(|(e, _, _)| {
+                    !icons.iter().any(|i| {
+                        (e.hwnd, e.owner_pid, e.guid, e.uid, e.callback_msg)
+                            == (i.hwnd, i.owner_pid, i.guid, i.uid, i.callback_msg)
+                    })
+                }) {
+                    st.pending = None;
+                }
+                st.capacity = capacity;
+                st.logical = logical;
+                st.physical = (w, h);
+                st.anchor = Some((anchor_x, anchor_y, monitor));
+                st.icons = icons;
+                st.dark = dark;
+            }
 
             let hwnd = HWND(self.hwnd as *mut c_void);
             let dark_val: i32 = if dark { 1 } else { 0 };
@@ -467,9 +629,19 @@ impl TrayDrawerPopup {
                 &border as *const u32 as *const c_void,
                 std::mem::size_of::<u32>() as u32,
             );
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, w, h, Default::default());
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                w,
+                h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
+            if !showing {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -499,11 +671,32 @@ impl Drop for TrayDrawerPopup {
     }
 }
 
+#[cfg(any(windows, test))]
+fn axis(start: i32, span: i32, anchor: i32, desired: i32, center: bool) -> (i32, i32) {
+    let span = span.max(1);
+    let pad = if span > 16 { 8 } else { 0 };
+    let size = desired.clamp(1, span - 2 * pad);
+    let lo = start.saturating_add(pad);
+    let hi = start.saturating_add(span - pad - size);
+    (
+        anchor
+            .saturating_sub(if center { size / 2 } else { size })
+            .clamp(lo, hi),
+        size,
+    )
+}
+
+#[cfg(any(windows, test))]
 const COLS: i32 = 5;
+#[cfg(any(windows, test))]
 const CELL_SIZE: i32 = 42;
+#[cfg(any(windows, test))]
 const CELL_GAP: i32 = 4;
+#[cfg(any(windows, test))]
 const PAD: i32 = 10;
+#[cfg(any(windows, test))]
 const FOOTER_H: i32 = 24;
+#[cfg(windows)]
 const ICON_DRAW_SIZE: i32 = 24;
 
 #[cfg(any(windows, test))]
@@ -511,6 +704,7 @@ fn drawer_dimensions(count: usize) -> (i32, i32) {
     if count == 0 {
         return (180, 62);
     }
+    let count = count.min(512);
     let cols = (count as i32).min(COLS).max(2);
     let rows = ((count as i32) + COLS - 1) / COLS;
     let w = PAD * 2 + cols * CELL_SIZE + (cols - 1) * CELL_GAP;
@@ -528,19 +722,39 @@ fn cell_origin(index: usize) -> (i32, i32) {
 }
 
 #[cfg(windows)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DrawerState {
+    acrylic: bool,
+    pending: Option<(TrayIconEntry, i32, i32)>,
+    anchor: Option<(i32, i32, MonitorRect)>,
+    logical: (i32, i32),
+    physical: (i32, i32),
+    offset: usize,
+    capacity: usize,
     icons: Vec<TrayIconEntry>,
     hovered: Option<usize>,
     dark: bool,
-    visible: bool,
     tracking_leave: bool,
 }
 
 #[cfg(windows)]
 impl DrawerState {
+    fn reset(&mut self) {
+        self.pending = None;
+        self.hovered = None;
+        self.tracking_leave = false;
+    }
+    fn page(&self) -> &[TrayIconEntry] {
+        &self.icons
+            [self.offset.min(self.icons.len())..(self.offset + self.capacity).min(self.icons.len())]
+    }
     fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
-        for idx in 0..self.icons.len() {
+        if x < 0 || y < 0 || x >= self.physical.0 || y >= self.physical.1 {
+            return None;
+        }
+        let x = x * self.logical.0 / self.physical.0;
+        let y = y * self.logical.1 / self.physical.1;
+        for idx in 0..self.page().len() {
             let (cx, cy) = cell_origin(idx);
             if x >= cx && x < cx + CELL_SIZE && y >= cy && y < cy + CELL_SIZE {
                 return Some(idx);
@@ -587,7 +801,7 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, st: &DrawerS
         }
     }
 
-    for (idx, entry) in st.icons.iter().enumerate() {
+    for (idx, entry) in st.page().iter().enumerate() {
         let (cx, cy) = cell_origin(idx);
         if st.hovered == Some(idx) {
             let hover_bg: [u8; 4] = if st.dark {
@@ -673,7 +887,7 @@ fn fill_rounded_rect(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn blit_premul_scaled(
     dst: &mut [u8],
     dst_w: usize,
@@ -685,7 +899,11 @@ fn blit_premul_scaled(
 ) {
     let sw = src.width as usize;
     let sh = src.height as usize;
-    if sw == 0 || sh == 0 || target_dim == 0 {
+    if sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) != Some(src.premultiplied_bgra.len())
+        || sw == 0
+        || sh == 0
+        || target_dim == 0
+    {
         return;
     }
     for py in 0..target_dim {
@@ -721,6 +939,31 @@ fn blit_premul_scaled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blit_rejects_bad_storage_and_clips() {
+        let mut dst = [0u8; 16];
+        let mut bmp = dock_core::IconBitmap {
+            width: u32::MAX,
+            height: u32::MAX,
+            premultiplied_bgra: vec![255; 4],
+        };
+        blit_premul_scaled(&mut dst, 2, 2, &bmp, 1, 1, 24);
+        assert_eq!(dst, [0; 16]);
+        bmp.width = 1;
+        bmp.height = 1;
+        blit_premul_scaled(&mut dst, 2, 2, &bmp, 1, 1, 24);
+        assert_eq!(dst[..12], [0; 12]);
+        assert_eq!(dst[12..], [255; 4]);
+    }
+
+    #[test]
+    fn tiny_and_negative_monitors() {
+        assert_eq!(axis(-1920, 1920, -1, 200, true), (-208, 200));
+        assert_eq!(axis(-10, 10, 0, 200, false), (-10, 10));
+        assert_eq!(axis(i32::MAX, 1, 0, 10, true), (i32::MAX, 1));
+        assert_eq!(drawer_dimensions(usize::MAX), drawer_dimensions(512));
+    }
 
     #[test]
     fn tray_drawer_grid_layout_scales_cleanly() {

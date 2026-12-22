@@ -1,15 +1,7 @@
 //! Native pure-Rust Windows 11 System Tray Host (`Shell_TrayWnd` `WM_COPYDATA` interceptor).
 //!
-//! Architecture proven by Cairo Shell (`ManagedShell`), `zebar` (`systray-util`), and `Seelen-UI`:
-//! - Creates a strictly hidden top-level `"Shell_TrayWnd"` spy window (with child `"TrayNotifyWnd"`)
-//!   positioned ahead of Explorer's hidden `Shell_TrayWnd` in Z-order.
-//! - Intercepts `WM_COPYDATA` (`dwData == 1`, `SHELLTRAYDATA`) packets sent by `shell32.dll`
-//!   whenever any app calls `Shell_NotifyIcon(NIM_ADD / NIM_MODIFY / NIM_DELETE / NIM_SETVERSION)`.
-//! - **Always forwards** `WM_COPYDATA` and `WM_USER..` messages onward to Explorer's real
-//!   `Shell_TrayWnd` so native Windows shell state remains 100% intact if the dock exits.
-//! - Broadcasts `RegisterWindowMessageW("TaskbarCreated")` on startup so all already-running tray
-//!   apps (WeChat, PixPin, Steam, NVIDIA, TranslucentTB, Security, USB, etc.) immediately populate
-//!   our built-in tray drawer with **zero bottom-right flash**.
+//! Mirror the shell notification stream without changing Explorer's Z order.
+//! TaskbarCreated requests re-registration. Apps may ignore this broadcast.
 
 use dock_core::IconBitmap;
 use std::sync::{Arc, Mutex};
@@ -20,6 +12,7 @@ const NIM_DELETE: u32 = 0x0000_0002;
 const NIM_SETVERSION: u32 = 0x0000_0004;
 
 const NIF_MESSAGE: u32 = 0x0000_0001;
+#[cfg(windows)]
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 const NIF_STATE: u32 = 0x0000_0008;
@@ -36,8 +29,9 @@ pub enum TrayClickKind {
 }
 
 /// Live system tray icon tracked natively by `SystemTrayHost`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayIconEntry {
+    pub owner_pid: u32,
     pub hwnd: u64,
     pub uid: u32,
     pub callback_msg: u32,
@@ -78,7 +72,20 @@ pub fn parse_shell_tray_data(bytes: &[u8]) -> Option<ParsedTrayPacket> {
     };
 
     let message = read_u32(4)?;
-    let _cb_size = read_u32(8)?;
+    if !matches!(message, NIM_ADD | NIM_DELETE | NIM_MODIFY | NIM_SETVERSION) {
+        return None;
+    }
+    // Some clients report the native 64-bit structure size even though
+    // Shell serializes handles into the packed 32-bit wire layout.
+    let size = match read_u32(8)? {
+        168 => 152,
+        952 if bytes.len() == 944 => 936,
+        968 => 952,
+        976 => 956,
+        n @ (24..=956) => n as usize,
+        _ => return None,
+    };
+    let bytes = bytes.get(..8 + size)?;
     // On 64-bit Windows, kernel handles (HWND/HICON) in SHELLTRAYDATA are 32-bit sign-extended.
     let hwnd = (read_u32(12)? as i32 as isize) as usize as u64;
     let uid = read_u32(16)?;
@@ -86,7 +93,12 @@ pub fn parse_shell_tray_data(bytes: &[u8]) -> Option<ParsedTrayPacket> {
     let callback_msg = read_u32(24)?;
     let hicon_raw = (read_u32(28)? as i32 as isize) as usize as u64;
 
-    if hwnd == 0 {
+    if hwnd == 0
+        || (flags & NIF_TIP != 0 && size < 152)
+        || (flags & NIF_STATE != 0 && size < 288)
+        || (flags & NIF_GUID != 0 && size < 952)
+        || (message == NIM_SETVERSION && size < 804)
+    {
         return None;
     }
 
@@ -115,9 +127,7 @@ pub fn parse_shell_tray_data(bytes: &[u8]) -> Option<ParsedTrayPacket> {
     };
 
     // szInfo: 256 UTF-16 code units (512 bytes: offset 296..808), then uVersion at offset 808.
-    let version = if (message == NIM_SETVERSION || message == NIM_ADD || message == NIM_MODIFY)
-        && bytes.len() >= 812
-    {
+    let version = if message == NIM_SETVERSION && bytes.len() >= 812 {
         read_u32(808)
     } else {
         None
@@ -127,6 +137,9 @@ pub fn parse_shell_tray_data(bytes: &[u8]) -> Option<ParsedTrayPacket> {
     let guid = if (flags & NIF_GUID) != 0 && bytes.len() >= 960 {
         let mut g = [0u8; 16];
         g.copy_from_slice(&bytes[944..960]);
+        if g == [0; 16] {
+            return None;
+        }
         Some(g)
     } else {
         None
@@ -152,16 +165,23 @@ pub fn apply_tray_packet(
     pkt: ParsedTrayPacket,
     extracted_icon: Option<IconBitmap>,
 ) {
+    #[cfg(windows)]
+    let owner_pid = unsafe {
+        let mut pid = 0;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(pkt.hwnd as *mut _),
+            Some(&mut pid),
+        );
+        pid
+    };
+    #[cfg(not(windows))]
+    let owner_pid = 0;
     let find_idx = |list: &[TrayIconEntry]| -> Option<usize> {
         if let Some(g) = pkt.guid {
-            if g != [0u8; 16] {
-                if let Some(pos) = list.iter().position(|e| e.guid == g) {
-                    return Some(pos);
-                }
-            }
+            return list.iter().position(|e| e.guid == g);
         }
         list.iter()
-            .position(|e| e.hwnd == pkt.hwnd && e.uid == pkt.uid)
+            .position(|e| e.guid == [0; 16] && e.hwnd == pkt.hwnd && e.uid == pkt.uid)
     };
 
     match pkt.message {
@@ -172,7 +192,7 @@ pub fn apply_tray_packet(
         }
         NIM_SETVERSION => {
             if let Some(idx) = find_idx(icons) {
-                if let Some(v) = pkt.version {
+                if let Some(v @ (0 | 3 | 4)) = pkt.version {
                     icons[idx].version = v;
                 }
             }
@@ -180,9 +200,17 @@ pub fn apply_tray_packet(
         NIM_ADD | NIM_MODIFY => {
             if let Some(idx) = find_idx(icons) {
                 let entry = &mut icons[idx];
+                if entry.owner_pid != owner_pid || pkt.message == NIM_ADD {
+                    entry.version = 0;
+                    entry.hidden = false;
+                    entry.callback_msg = 0;
+                    entry.tooltip.clear();
+                    entry.icon = None;
+                }
+                entry.owner_pid = owner_pid;
                 entry.hwnd = pkt.hwnd;
                 entry.uid = pkt.uid;
-                if (pkt.flags & NIF_MESSAGE) != 0 && pkt.callback_msg != 0 {
+                if (pkt.flags & NIF_MESSAGE) != 0 {
                     entry.callback_msg = pkt.callback_msg;
                 }
                 if let Some(tip) = pkt.tooltip {
@@ -202,11 +230,15 @@ pub fn apply_tray_packet(
                     entry.icon = Some(bmp);
                 }
             } else {
+                if icons.len() >= 512 {
+                    return;
+                }
                 let hidden = pkt
                     .state
                     .map(|(st, mask)| (mask & NIS_HIDDEN) != 0 && (st & NIS_HIDDEN) != 0)
                     .unwrap_or(false);
                 icons.push(TrayIconEntry {
+                    owner_pid,
                     hwnd: pkt.hwnd,
                     uid: pkt.uid,
                     callback_msg: if (pkt.flags & NIF_MESSAGE) != 0 {
@@ -232,7 +264,11 @@ pub struct SystemTrayHost {
     #[cfg(windows)]
     tray_hwnd: usize,
     #[cfg(windows)]
-    notify_hwnd: usize,
+    last_refresh: std::cell::Cell<std::time::Instant>,
+    #[cfg(windows)]
+    explorer: std::cell::Cell<usize>,
+    #[cfg(windows)]
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl SystemTrayHost {
@@ -250,12 +286,11 @@ impl SystemTrayHost {
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow,
-                PostMessageW, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-                GWLP_USERDATA, GWL_STYLE, HICON, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_ACTIVATEAPP, WM_COMMAND,
-                WM_COPYDATA, WM_DESTROY, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD,
-                WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                PostMessageW, RegisterClassW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos,
+                GWLP_USERDATA, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CLOSE, WM_COPYDATA,
+                WM_DESTROY, WM_USER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+                WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             };
 
             struct SpyState {
@@ -270,55 +305,65 @@ impl SystemTrayHost {
             ) -> LRESULT {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SpyState;
                 if !ptr.is_null() {
-                    let state = &*ptr;
+                    // Do not borrow user data across calls that can pump messages.
+                    let icons = Arc::clone(&(*ptr).icons);
+                    let forward = || {
+                        let Some(target) = crate::taskbar::find_explorer_tray_wnd() else {
+                            return LRESULT(0);
+                        };
+                        if target == hwnd || !IsWindow(Some(target)).as_bool() {
+                            return LRESULT(0);
+                        }
+                        let mut result = 0;
+                        if SendMessageTimeoutW(
+                            target,
+                            msg,
+                            wparam,
+                            lparam,
+                            SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                            500,
+                            Some(&mut result),
+                        )
+                        .0 == 0
+                        {
+                            return LRESULT(0);
+                        }
+                        LRESULT(result as isize)
+                    };
                     match msg {
                         WM_COPYDATA => {
-                            if lparam.0 != 0 {
+                            if lparam.0 == 0 {
+                                return LRESULT(0);
+                            }
+                            {
                                 let cds = &*(lparam.0 as *const COPYDATASTRUCT);
                                 if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData >= 32 {
                                     let len = (cds.cbData as usize).min(2048);
-                                    let slice = std::slice::from_raw_parts(
-                                        cds.lpData as *const u8,
-                                        len,
-                                    );
+                                    let slice =
+                                        std::slice::from_raw_parts(cds.lpData as *const u8, len);
                                     if let Some(pkt) = parse_shell_tray_data(slice) {
-                                        let extracted = if (pkt.flags & NIF_ICON) != 0
-                                            && pkt.hicon_raw != 0
-                                        {
-                                            crate::icons::hicon_to_bitmap(
-                                                HICON(pkt.hicon_raw as *mut c_void),
-                                                32,
-                                            )
-                                            .or_else(|| {
-                                                crate::icons::extract_window_icon(pkt.hwnd, 32)
-                                            })
-                                        } else if pkt.message == NIM_ADD {
-                                            crate::icons::extract_window_icon(pkt.hwnd, 32)
-                                        } else {
-                                            None
-                                        };
-                                        if let Ok(mut list) = state.icons.lock() {
+                                        let extracted =
+                                            if (pkt.flags & NIF_ICON) != 0 && pkt.hicon_raw != 0 {
+                                                crate::icons::hicon_to_bitmap(
+                                                    HICON(pkt.hicon_raw as *mut c_void),
+                                                    32,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                        if let Ok(mut list) = icons.lock() {
                                             apply_tray_packet(&mut list, pkt, extracted);
                                         }
                                     }
                                 }
                             }
-                            // Always forward to Explorer's real Shell_TrayWnd so native state stays intact.
-                            if let Some(explorer) = crate::taskbar::find_explorer_tray_wnd() {
-                                if IsWindow(Some(explorer)).as_bool() {
-                                    return SendMessageW(explorer, msg, wparam, lparam);
-                                }
-                            }
-                            return LRESULT(1);
+                            return forward();
                         }
-                        WM_WINDOWPOSCHANGED => {
+                        WM_CLOSE => return LRESULT(0),
+                        WM_WINDOWPOSCHANGING => {
                             if lparam.0 != 0 {
-                                let wp = &*(lparam.0 as *const WINDOWPOS);
-                                if (wp.flags & SWP_SHOWWINDOW).0 != 0 {
-                                    // Never let the hidden spy window become visually shown.
-                                    let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                                    SetWindowLongPtrW(hwnd, GWL_STYLE, st & !(WS_VISIBLE.0 as isize));
-                                }
+                                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                                wp.flags &= !SWP_SHOWWINDOW;
                             }
                         }
                         WM_DESTROY => {
@@ -329,22 +374,29 @@ impl SystemTrayHost {
                         _ => {}
                     }
 
-                    // Forward shell / user commands to Explorer's real Shell_TrayWnd.
-                    if msg == WM_ACTIVATEAPP || msg == WM_COMMAND || msg >= WM_USER {
-                        if let Some(explorer) = crate::taskbar::find_explorer_tray_wnd() {
-                            if IsWindow(Some(explorer)).as_bool() {
-                                if msg == WM_USER + 372 {
-                                    let _ = PostMessageW(Some(explorer), msg, wparam, lparam);
-                                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                                }
-                                return SendMessageW(explorer, msg, wparam, lparam);
+                    // Never reflect registered broadcasts (including TaskbarCreated).
+                    if (WM_USER..0xc000).contains(&msg) {
+                        if msg == WM_USER + 372 {
+                            if let Some(target) = crate::taskbar::find_explorer_tray_wnd() {
+                                let _ = PostMessageW(Some(target), msg, wparam, lparam);
                             }
+                            return LRESULT(0);
                         }
+                        return forward();
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            let explorer = crate::taskbar::find_explorer_tray_wnd()?;
+            unsafe extern "system" fn notify_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
             let module = GetModuleHandleW(PCWSTR::null()).ok()?;
             let tray_class = w!("Shell_TrayWnd");
             let notify_class = w!("TrayNotifyWnd");
@@ -355,10 +407,12 @@ impl SystemTrayHost {
                 lpszClassName: tray_class,
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc_tray);
+            if RegisterClassW(&wc_tray) == 0 {
+                return None;
+            }
 
             let wc_notify = WNDCLASSW {
-                lpfnWndProc: Some(DefWindowProcW),
+                lpfnWndProc: Some(notify_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: notify_class,
                 ..Default::default()
@@ -404,21 +458,10 @@ impl SystemTrayHost {
                 None,
                 Some(HINSTANCE(module.0)),
                 None,
-            )
-            .unwrap_or_default();
-
-            // Place Explorer's hidden Shell_TrayWnd below our spy so FindWindow("Shell_TrayWnd")
-            // reaches our spy first, then broadcast TaskbarCreated so all apps re-register icons.
-            if let Some(explorer) = crate::taskbar::find_explorer_tray_wnd() {
-                let _ = SetWindowPos(
-                    explorer,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            );
+            if notify_hwnd.is_err() {
+                let _ = DestroyWindow(tray_hwnd);
+                return None;
             }
             let _ = SetWindowPos(
                 tray_hwnd,
@@ -435,7 +478,9 @@ impl SystemTrayHost {
             Some(Self {
                 icons,
                 tray_hwnd: tray_hwnd.0 as usize,
-                notify_hwnd: notify_hwnd.0 as usize,
+                last_refresh: std::cell::Cell::new(std::time::Instant::now()),
+                explorer: std::cell::Cell::new(explorer.0 as usize),
+                _thread: Default::default(),
             })
         }
 
@@ -453,24 +498,16 @@ impl SystemTrayHost {
             use windows::core::{w, PCWSTR};
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, SetWindowPos, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE,
+                FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             };
 
             let own = HWND(self.tray_hwnd as *mut c_void);
-            if FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() == Some(own) {
+            let Some(shell) = crate::taskbar::find_explorer_tray_wnd() else {
                 return;
-            }
-            if let Some(explorer) = crate::taskbar::find_explorer_tray_wnd() {
-                let _ = SetWindowPos(
-                    explorer,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            };
+            let restarted = self.explorer.replace(shell.0 as usize) != shell.0 as usize;
+            if !restarted && FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() == Some(own) {
+                return;
             }
             let _ = SetWindowPos(
                 own,
@@ -481,6 +518,10 @@ impl SystemTrayHost {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            if restarted {
+                self.last_refresh.set(std::time::Instant::now());
+                broadcast_taskbar_created();
+            }
         }
     }
 
@@ -489,36 +530,40 @@ impl SystemTrayHost {
         self.ensure_topmost();
         #[cfg(windows)]
         unsafe {
+            if self.last_refresh.get().elapsed() < std::time::Duration::from_secs(5) {
+                return;
+            }
+            self.last_refresh.set(std::time::Instant::now());
             broadcast_taskbar_created();
         }
     }
 
     /// Prunes destroyed windows and returns all active, non-hidden system tray icons.
     pub fn snapshot_icons(&self) -> Vec<TrayIconEntry> {
-        let Ok(mut list) = self.icons.lock() else {
+        let Ok(list) = self.icons.lock() else {
             return Vec::new();
         };
 
         #[cfg(windows)]
-        unsafe {
-            use std::ffi::c_void;
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-            list.retain(|entry| IsWindow(Some(HWND(entry.hwnd as *mut c_void))).as_bool());
-        }
+        let list = {
+            let mut list = list;
+            list.retain(|entry| crate::window_matches_process(entry.hwnd, entry.owner_pid));
+            list
+        };
 
-        list.iter()
-            .filter(|e| !e.hidden)
-            .cloned()
-            .collect()
+        list.iter().filter(|e| !e.hidden).cloned().collect()
     }
 
-    /// Looks up an active tray icon whose tooltip contains `needle` (case-insensitive).
+    /// Looks up an active tray icon whose tooltip starts with the word `needle` (case-insensitive).
     pub fn find_by_name(&self, needle: &str) -> Option<TrayIconEntry> {
         let q = needle.to_ascii_lowercase();
-        self.snapshot_icons()
-            .into_iter()
-            .find(|e| e.tooltip.to_ascii_lowercase().contains(&q))
+        self.snapshot_icons().into_iter().find(|e| {
+            e.callback_msg >= 0x400
+                && e.tooltip
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&q))
+        })
     }
 }
 
@@ -530,14 +575,11 @@ impl Drop for SystemTrayHost {
             use windows::core::{w, PCWSTR};
             use windows::Win32::Foundation::{HINSTANCE, HWND};
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, UnregisterClassW};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DestroyWindow, IsWindow, UnregisterClassW,
+            };
 
-            if self.notify_hwnd != 0 {
-                let h = HWND(self.notify_hwnd as *mut c_void);
-                if IsWindow(Some(h)).as_bool() {
-                    let _ = DestroyWindow(h);
-                }
-            }
+            // DestroyWindow also destroys the child.
             if self.tray_hwnd != 0 {
                 let h = HWND(self.tray_hwnd as *mut c_void);
                 if IsWindow(Some(h)).as_bool() {
@@ -568,13 +610,23 @@ unsafe fn broadcast_taskbar_created() {
     }
 }
 
+#[cfg(any(windows, test))]
+fn callback_args(version: u32, uid: u32, event: u32, x: i32, y: i32) -> (usize, isize) {
+    if version == 4 {
+        let pos = x as u16 as u32 | ((y as u16 as u32) << 16);
+        (pos as usize, ((event & 0xffff) | (uid << 16)) as isize)
+    } else {
+        (uid as usize, event as isize)
+    }
+}
+
 /// Dispatches an authentic native left/double/right click directly to a tray icon's owning app.
 pub fn dispatch_tray_click(
     icon: &TrayIconEntry,
     kind: TrayClickKind,
     screen_x: i32,
     screen_y: i32,
-) {
+) -> bool {
     #[cfg(windows)]
     unsafe {
         use std::ffi::c_void;
@@ -588,29 +640,21 @@ pub fn dispatch_tray_click(
         const NIN_SELECT: u32 = WM_USER;
 
         let hwnd = HWND(icon.hwnd as *mut c_void);
-        if !IsWindow(Some(hwnd)).as_bool() || icon.callback_msg == 0 {
-            return;
-        }
-
-        let mut pid = 0u32;
+        let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !(WM_USER..=0xffff).contains(&icon.callback_msg)
+            || pid == 0
+            || pid == std::process::id()
+            || pid != icon.owner_pid
+        {
+            return false;
         }
-
-        let mouse_packed =
-            ((screen_x as i16 as u16) as u32) | (((screen_y as i16 as u16) as u32) << 16);
-
-        let send = |event_msg: u32| {
-            let (wparam, lparam) = if icon.version >= 4 {
-                (
-                    WPARAM(mouse_packed as usize),
-                    LPARAM(((event_msg & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as usize as isize),
-                )
-            } else {
-                (WPARAM(icon.uid as usize), LPARAM(event_msg as usize as isize))
-            };
-            let _ = SendNotifyMessageW(hwnd, icon.callback_msg, wparam, lparam);
+        let _ = AllowSetForegroundWindow(pid);
+        let mut delivered = false;
+        let mut send = |event_msg: u32| {
+            let (w, l) = callback_args(icon.version, icon.uid, event_msg, screen_x, screen_y);
+            delivered |= SendNotifyMessageW(hwnd, icon.callback_msg, WPARAM(w), LPARAM(l)).is_ok();
         };
 
         match kind {
@@ -633,11 +677,13 @@ pub fn dispatch_tray_click(
                 }
             }
         }
+        delivered
     }
 
     #[cfg(not(windows))]
     {
         let _ = (icon, kind, screen_x, screen_y);
+        false
     }
 }
 
@@ -645,7 +691,14 @@ pub fn dispatch_tray_click(
 mod tests {
     use super::*;
 
-    fn build_wire_packet(msg: u32, hwnd: u32, uid: u32, flags: u32, tip: &str, version: u32) -> Vec<u8> {
+    fn build_wire_packet(
+        msg: u32,
+        hwnd: u32,
+        uid: u32,
+        flags: u32,
+        tip: &str,
+        version: u32,
+    ) -> Vec<u8> {
         let mut buf = vec![0u8; 960];
         buf[4..8].copy_from_slice(&msg.to_le_bytes());
         buf[8..12].copy_from_slice(&(952u32).to_le_bytes());
@@ -690,5 +743,42 @@ mod tests {
         assert!(parse_shell_tray_data(&[0u8; 16]).is_none());
         let null_hwnd = build_wire_packet(NIM_ADD, 0, 1, NIF_TIP, "Bad", 0);
         assert!(parse_shell_tray_data(&null_hwnd).is_none());
+    }
+
+    #[test]
+    fn truncated_wire_fields_and_bad_sizes_are_rejected() {
+        let mut b = build_wire_packet(NIM_ADD, 1, 0, NIF_GUID, "", 0);
+        b[944] = 1;
+        for n in 0..b.len() {
+            assert!(parse_shell_tray_data(&b[..n]).is_none());
+        }
+        for size in [0u32, 23, 152, 936, u32::MAX] {
+            b[8..12].copy_from_slice(&size.to_le_bytes());
+            assert!(parse_shell_tray_data(&b).is_none());
+        }
+    }
+    #[test]
+    fn guid_identity_and_hidden_mask() {
+        let mut list = vec![];
+        let mut b = build_wire_packet(NIM_ADD, 1, 0, NIF_GUID | NIF_STATE, "", 0);
+        b[288] = 1;
+        b[292] = 1;
+        for id in [1, 2] {
+            b[944] = id;
+            apply_tray_packet(&mut list, parse_shell_tray_data(&b).unwrap(), None);
+        }
+        assert_eq!(list.len(), 2);
+        b[4] = 1;
+        b[288] = 0;
+        apply_tray_packet(&mut list, parse_shell_tray_data(&b).unwrap(), None);
+        assert!(list[0].hidden && !list[1].hidden);
+    }
+    #[test]
+    fn v4_signed_coordinates_and_legacy_ids() {
+        assert_eq!(
+            callback_args(4, 0x12345, 0x7b, -2, -3),
+            (0xfffdfffe, 0x2345007b)
+        );
+        assert_eq!(callback_args(3, 0x12345, 0x7b, -2, -3), (0x12345, 0x7b));
     }
 }

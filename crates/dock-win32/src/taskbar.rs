@@ -141,7 +141,11 @@ pub fn find_explorer_tray_wnd() -> Option<windows::Win32::Foundation::HWND> {
         use windows::core::{w, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
 
-        let own_pid = std::process::id();
+        // The watchdog and any other shell proxies have different PIDs too.
+        let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+        let mut shell_pid = 0;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        if shell_pid == 0 || shell_pid == std::process::id() { return None; }
         let mut seen = std::collections::HashSet::new();
         let mut cursor = None;
         while let Ok(hwnd) = FindWindowExW(None, cursor, w!("Shell_TrayWnd"), PCWSTR::null()) {
@@ -150,7 +154,7 @@ pub fn find_explorer_tray_wnd() -> Option<windows::Win32::Foundation::HWND> {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 && pid != own_pid {
+            if pid == shell_pid {
                 return Some(hwnd);
             }
             cursor = Some(hwnd);

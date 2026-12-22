@@ -117,7 +117,7 @@ fn main() {
     let watcher = WinEventWatcher::install();
     let tray_host = SystemTrayHost::start();
     if tray_host.is_none() {
-        warn!("failed to start built-in SystemTrayHost; tray drawer will fall back to Windows overflow");
+        warn!("failed to start built-in SystemTrayHost; tray drawer unavailable");
     }
     let mut tray_drawer = match TrayDrawerPopup::new() {
         Ok(d) => Some(d),
@@ -297,7 +297,7 @@ fn desired_dock_surface_size(
     } else {
         item_count as f32 * dock_cfg.icon_size + (item_count - 1) as f32 * spacing
     };
-    let div_gap = 18.0_f32;
+    let div_gap = 16.0_f32;
     let left_div = if left_w > 0.0 && (icons_w > 0.0 || right_w > 0.0) {
         div_gap
     } else {
@@ -310,14 +310,46 @@ fn desired_dock_surface_size(
     };
     // Keep horizontal window bounds tightly hugging the floating dock capsule + magnification slack.
     let mag_slack = if item_count > 0 && state.config.magnification.enabled {
-        ((state.config.magnification.max_scale - 1.0).max(0.0) * dock_cfg.icon_size * 2.2)
-            .clamp(36.0, 96.0)
+        // Bound the sum of Gaussian scale increments independently of pointer position.
+        let stride = (dock_cfg.icon_size + spacing).max(1.0);
+        let affected = (1.0 + 2.507 * state.config.magnification.sigma.max(1.0) / stride)
+            .min(item_count as f32);
+        16.0 + (state.config.magnification.max_scale - 1.0).max(0.0)
+            * dock_cfg.icon_size * affected * 1.05
     } else {
         28.0
     };
     let w = (left_w + left_div + icons_w + right_div + right_w + dock_cfg.padding_x * 2.0 + mag_slack)
         .ceil() as i32;
-    (w.max(220), DOCK_SURFACE_HEIGHT)
+    let scale = if state.config.magnification.enabled {
+        state.config.magnification.max_scale.max(1.0)
+    } else { 1.0 };
+    let headroom = dock_cfg.icon_size * scale + dock_cfg.padding_y + dock_cfg.bottom_margin + 24.0;
+    (w.max(220), DOCK_SURFACE_HEIGHT.max(headroom.ceil() as i32))
+}
+
+#[test]
+fn compact_surface_remains_stable_on_hover_and_fits_wake_hit() {
+    let mut state = DockState::new(DockConfig::default());
+    for i in 0..8 { state.apply(DockEvent::PinDroppedFile { path: format!("app{i}.exe") }); }
+    let (w,h) = desired_dock_surface_size(&state,&[],&[]);
+    assert_eq!(h,110);
+    let mut engine = MagnificationEngine::new(8);
+    state.pointer_pos=Some((w as f32/2.,80.));
+    assert_eq!(desired_dock_surface_size(&state,&[],&[]),(w,h));
+    for _ in 0..90 {
+        let frame=engine.step(8,Some(w as f32/2.),w as f32,h as f32,0.016,&state.config.dock,&state.config.magnification);
+        assert!(frame.dock_left>=0.);
+    }
+    state.apply(DockEvent::MaximizedChanged(true));
+    assert_eq!(desired_dock_surface_size(&state,&[],&[]),(196,56));
+    let frame=engine.step(8,None,196.,56.,0.016,&state.config.dock,&state.config.magnification);
+    let hit=frame.wake_hit;
+    let bounds=HitBounds{left:hit.left,top:hit.top,right:hit.left+hit.width,bottom:hit.top+hit.height};
+    for (x,y) in [(98.,55.),(5.,54.),(98.,30.)] {
+        assert_eq!(bounds.contains(x,y),MagnificationEngine::hit_test_wake_pill(&frame,x,y));
+    }
+    assert!(in_dock_zone(&frame,(-960,-1),(-1058,-56),56.,8.));
 }
 
 fn effective_appearance(
@@ -470,11 +502,11 @@ fn in_dock_zone(
         + 28.0;
     let resting_top = (surface_height - last_frame.dock_height - bottom_margin - 44.0).max(0.0);
     let dock_top = (last_frame.dock_top - 44.0).min(resting_top).max(0.0);
-    let dock_bottom = surface_height + 6.0;
+    let dock_bottom = surface_height;
     cx >= dock_left
         && cx <= dock_right
         && cy >= dock_top
-        && cy <= dock_bottom
+        && cy < dock_bottom
 }
 
 #[test]
@@ -487,6 +519,7 @@ fn wake_zone_includes_slide_and_excludes_browser_on_negative_monitor() {
     assert!(inside((-960, -1)));
     assert!(inside((-960, -65)));
     assert!(!inside((-960, -180)));
+    assert!(!inside((-960, 0)));
     assert!(!inside((i32::MAX, -1)));
 }
 
@@ -551,6 +584,8 @@ fn run_event_loop(
         let mut last_edge_poll = Instant::now();
         let mut pending_window_resync: Option<Instant> = None;
         let mut pressed_icon = false;
+        let mut pressed_widget = None;
+        let mut pressed_wake = false;
         let mut preview_due: Option<Instant> = None;
         let mut preview_visible = false;
         let mut retry_frame = false;
@@ -698,6 +733,10 @@ fn run_event_loop(
                     }
                     WindowUiEvent::LeftDown { x, y } => {
                         pressed_icon = false;
+                        pressed_widget = MagnificationEngine::hit_test_widget(&last_frame,x,y)
+                            .map(|w| w.model.widget_id.clone());
+                        pressed_wake = state.is_wake_pill_mode()
+                            && MagnificationEngine::hit_test_wake_pill(&last_frame,x,y);
                         if state.is_wake_pill_mode() {
                             continue;
                         }
@@ -707,10 +746,12 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::LeftUp { x, y } => {
+                        let widget_down = pressed_widget.take();
+                        let wake_down = std::mem::take(&mut pressed_wake);
                         let icon_down = std::mem::take(&mut pressed_icon);
                         if icon_down && state.drag.is_none() { continue; }
                         if state.is_wake_pill_mode() {
-                            if MagnificationEngine::hit_test_wake_pill(&last_frame, x, y)
+                            if wake_down && MagnificationEngine::hit_test_wake_pill(&last_frame, x, y)
                                 && state.apply(DockEvent::WakeBarClicked)
                             {
                                 physics.set_hidden_progress(state.is_hidden());
@@ -759,6 +800,7 @@ fn run_event_loop(
                                 hit_w.left + hit_w.width * 0.5,
                                 hit_w.top,
                             );
+                            if widget_down.as_ref() != Some(&wid) || state.is_hidden() || wake_down { continue; }
                             // Dismiss hover tooltip immediately before opening Tray/Start/Search popups
                             // so the tooltip pill never covers the bottom row of Windows flyouts.
                             let _ = state.apply(DockEvent::HoveredWidgetChanged(None));
@@ -868,6 +910,7 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::ToggleDockHotkey => {
+                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
                         if state.apply(DockEvent::ToggleManualHide) {
                             physics.set_hidden_progress(state.is_hidden());
                             if state.is_hidden() {
@@ -1195,6 +1238,11 @@ fn run_event_loop(
             if now.duration_since(last_edge_poll) >= Duration::from_millis(120) {
                 last_edge_poll = now;
                 needs_redraw |= retry_frame;
+                if let (Some(host),Some(drawer))=(tray_host.as_ref(),tray_drawer.as_mut()) {
+                    if drawer.is_visible() {
+                        drawer.refresh(host.snapshot_icons());
+                    }
+                }
 
                 // Deterministically collapse a wake-revealed dock when the cursor leaves the dock
                 // area (even if Windows drops WM_MOUSELEAVE on WS_EX_NOACTIVATE popups).
@@ -1214,14 +1262,17 @@ fn run_event_loop(
                 }
 
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
-                    && state.pointer_pos.is_none()
+                    && state.pointer_pos.is_none() && state.drag.is_none()
+                    && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
                 {
                     if let Some(mon) = monitor_at_cursor() {
+                        let previous_size = (window.width,window.height);
                         if window.move_to_monitor(mon) {
-                            if let Err(err) =
-                                renderer.resize(window.width as u32, window.height as u32)
-                            {
-                                warn!(%err, "failed to resize swapchain after monitor change");
+                            state.wake_pill_hovered = false;
+                            if previous_size != (window.width, window.height) {
+                                if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
+                                    warn!(%err, "failed to resize swapchain after monitor change");
+                                }
                             }
                             needs_redraw = true;
                         }
@@ -1337,8 +1388,22 @@ fn run_event_loop(
                 let (old_ox, old_oy) = (window.origin_x, window.origin_y);
                 if window.sync_compact_bounds(want_w, want_h) {
                     if let Some((px, py)) = &mut state.pointer_pos {
-                        *px -= (window.origin_x - old_ox) as f32;
-                        *py -= (window.origin_y - old_oy) as f32;
+                        *px += old_ox.saturating_sub(window.origin_x) as f32;
+                        *py += old_oy.saturating_sub(window.origin_y) as f32;
+                    }
+                    if let Some(drag) = &mut state.drag {
+                        let dx = old_ox.saturating_sub(window.origin_x) as f32;
+                        drag.start_x += dx;
+                        drag.current_x += dx;
+                    }
+                    state.hovered_item = None;
+                    state.hovered_widget = None;
+                    state.hover_preview = None;
+                    preview_due = None;
+                    preview_visible = false;
+                    if let Some(p) = preview.as_mut() { p.hide(); }
+                    if state.manually_hidden {
+                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
                     }
                     if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
                         warn!(%err, "failed to resize swapchain for compact dock bounds");
@@ -1442,7 +1507,7 @@ fn execute_widget_action(
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
         open_input_method_switcher, open_notification_center, open_start_menu, open_windows_search,
-        send_media_key, toggle_hidden_tray_overflow, trigger_pixpin_screenshot, MediaKey,
+        send_media_key, trigger_pixpin_screenshot, MediaKey,
     };
 
     use dock_win32::systray::{dispatch_tray_click, TrayClickKind};
@@ -1452,26 +1517,22 @@ fn execute_widget_action(
         WidgetAction::OpenWindowsSearch => open_windows_search(),
         WidgetAction::ToggleTrayOverflow => {
             if let (Some(host), Some(drawer)) = (tray_host.as_ref(), tray_drawer.as_mut()) {
-                let mut entries = host.snapshot_icons();
-                if entries.is_empty() {
-                    host.refresh();
-                    entries = host.snapshot_icons();
-                }
+                let entries = host.snapshot_icons();
+                if entries.is_empty() && !drawer.is_visible() { host.refresh(); }
                 drawer.toggle(entries, anchor_screen.0, anchor_screen.1, monitor, dark);
             } else {
-                toggle_hidden_tray_overflow(anchor_screen.0, anchor_screen.1);
+                warn!("built-in tray unavailable");
             }
         }
         WidgetAction::TriggerPixPinScreenshot => {
             if let Some(host) = tray_host.as_ref() {
                 if let Some(pixpin) = host.find_by_name("pixpin") {
-                    dispatch_tray_click(
+                    if dispatch_tray_click(
                         &pixpin,
                         TrayClickKind::LeftClick,
                         anchor_screen.0,
                         anchor_screen.1,
-                    );
-                    return;
+                    ) { return; }
                 }
             }
             trigger_pixpin_screenshot();
