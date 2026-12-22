@@ -297,7 +297,7 @@ impl SystemTrayHost {
                 icons: Arc<Mutex<Vec<TrayIconEntry>>>,
             }
 
-            unsafe extern "system" fn spy_wnd_proc(
+            unsafe fn spy_wnd_proc(
                 hwnd: HWND,
                 msg: u32,
                 wparam: WPARAM,
@@ -343,7 +343,10 @@ impl SystemTrayHost {
                                         std::slice::from_raw_parts(cds.lpData as *const u8, len);
                                     if let Some(pkt) = parse_shell_tray_data(slice) {
                                         let extracted =
-                                            if (pkt.flags & NIF_ICON) != 0 && pkt.hicon_raw != 0 {
+                                            if matches!(pkt.message, NIM_ADD | NIM_MODIFY)
+                                                && (pkt.flags & NIF_ICON) != 0
+                                                && pkt.hicon_raw != 0
+                                            {
                                                 crate::icons::hicon_to_bitmap_native(HICON(
                                                     pkt.hicon_raw as *mut c_void,
                                                 ))
@@ -401,7 +404,7 @@ impl SystemTrayHost {
             let notify_class = w!("TrayNotifyWnd");
 
             let wc_tray = WNDCLASSW {
-                lpfnWndProc: Some(spy_wnd_proc),
+                lpfnWndProc: guarded_wnd_proc!(spy_wnd_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: tray_class,
                 ..Default::default()

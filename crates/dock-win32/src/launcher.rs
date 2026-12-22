@@ -247,7 +247,7 @@ impl QuickSearchPopup {
                 .map_err(|e| Win32Error::Api(format!("GetModuleHandleW QuickSearchPopup: {e}")))?;
             let class_name = w!("Windows11DockSpotlight");
 
-            unsafe extern "system" fn quicksearchpopup_wnd_proc(
+            unsafe fn quicksearchpopup_wnd_proc(
                 hwnd: HWND,
                 msg: u32,
                 wparam: WPARAM,
@@ -592,7 +592,7 @@ impl QuickSearchPopup {
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(quicksearchpopup_wnd_proc),
+                lpfnWndProc: guarded_wnd_proc!(quicksearchpopup_wnd_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: class_name,
                 ..Default::default()

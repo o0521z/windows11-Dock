@@ -28,7 +28,7 @@ impl DockTooltipPopup {
                 .map_err(|e| Win32Error::Api(format!("GetModuleHandleW DockTooltipPopup: {e}")))?;
             let class_name = w!("Windows11DockDockTooltipPopup");
 
-            unsafe extern "system" fn docktooltippopup_wnd_proc(
+            unsafe fn docktooltippopup_wnd_proc(
                 hwnd: HWND,
                 msg: u32,
                 wparam: WPARAM,
@@ -215,7 +215,7 @@ impl DockTooltipPopup {
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(docktooltippopup_wnd_proc),
+                lpfnWndProc: guarded_wnd_proc!(docktooltippopup_wnd_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: class_name,
                 ..Default::default()

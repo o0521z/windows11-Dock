@@ -30,7 +30,7 @@ impl ImeSwitcherPopup {
                 .map_err(|e| Win32Error::Api(format!("GetModuleHandleW ImeSwitcherPopup: {e}")))?;
             let class_name = w!("Windows11DockImeSwitcherPopup");
 
-            unsafe extern "system" fn imeswitcherpopup_wnd_proc(
+            unsafe fn imeswitcherpopup_wnd_proc(
                 hwnd: HWND,
                 msg: u32,
                 wparam: WPARAM,
@@ -334,7 +334,7 @@ impl ImeSwitcherPopup {
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(imeswitcherpopup_wnd_proc),
+                lpfnWndProc: guarded_wnd_proc!(imeswitcherpopup_wnd_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: class_name,
                 ..Default::default()

@@ -101,7 +101,7 @@ impl TrayDrawerPopup {
                 .map_err(|e| Win32Error::Api(format!("GetModuleHandleW tray drawer: {e}")))?;
             let class_name = w!("Windows11DockTrayDrawer");
 
-            unsafe extern "system" fn drawer_wnd_proc(
+            unsafe fn drawer_wnd_proc(
                 hwnd: HWND,
                 msg: u32,
                 wparam: WPARAM,
@@ -420,7 +420,7 @@ impl TrayDrawerPopup {
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-                lpfnWndProc: Some(drawer_wnd_proc),
+                lpfnWndProc: guarded_wnd_proc!(drawer_wnd_proc),
                 hInstance: HINSTANCE(module.0),
                 lpszClassName: class_name,
                 ..Default::default()

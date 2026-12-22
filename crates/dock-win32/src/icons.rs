@@ -185,8 +185,9 @@ pub(crate) unsafe fn hicon_to_bitmap_native(
     use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HGDIOBJ};
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
     let mut info = ICONINFO::default();
-    let mut native_dim = 16;
-    if GetIconInfo(hicon, &mut info).is_ok() {
+    GetIconInfo(hicon, &mut info).ok()?;
+    let mut native_dim = 0;
+    {
         let color = !info.hbmColor.is_invalid();
         let src = if color { info.hbmColor } else { info.hbmMask };
         let mut bm = BITMAP::default();
@@ -209,6 +210,9 @@ pub(crate) unsafe fn hicon_to_bitmap_native(
                 let _ = DeleteObject(HGDIOBJ(h.0));
             }
         }
+    }
+    if native_dim <= 0 {
+        return None;
     }
     hicon_to_bitmap(hicon, native_dim.clamp(16, 128))
 }
@@ -262,7 +266,9 @@ pub(crate) unsafe fn hicon_to_bitmap(
     let old = SelectObject(hdc, HGDIOBJ(hbm.0));
     let drawn =
         !old.is_invalid() && DrawIconEx(hdc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
-    let _ = SelectObject(hdc, old);
+    if !old.is_invalid() {
+        let _ = SelectObject(hdc, old);
+    }
 
     let result = if drawn && windows::Win32::Graphics::Gdi::GdiFlush().as_bool() {
         let mut pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec();
@@ -299,8 +305,8 @@ pub(crate) unsafe fn hicon_to_bitmap(
         None
     };
 
-    let _ = DeleteObject(HGDIOBJ(hbm.0));
     let _ = DeleteDC(hdc);
+    let _ = DeleteObject(HGDIOBJ(hbm.0));
     result
 }
 

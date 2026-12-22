@@ -4,6 +4,29 @@
 //! On non-Windows hosts (e.g. macOS/Linux dev machines), lightweight stubs compile cleanly
 //! so `cargo test --workspace` always succeeds.
 
+// The ABI boundary itself cannot unwind. Log via the panic hook, then let
+// the outer message loop shut down and restore the taskbar on the UI thread.
+#[cfg(windows)]
+macro_rules! guarded_wnd_proc {
+    ($handler:ident) => {{
+        unsafe extern "system" fn dispatch(
+            hwnd: windows::Win32::Foundation::HWND,
+            msg: u32,
+            wp: windows::Win32::Foundation::WPARAM,
+            lp: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            match std::panic::catch_unwind(|| $handler(hwnd, msg, wp, lp)) {
+                Ok(result) => result,
+                Err(_) => {
+                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(1);
+                    windows::Win32::Foundation::LRESULT(0)
+                }
+            }
+        }
+        Some(dispatch)
+    }};
+}
+
 pub mod appbar;
 pub mod backdrop;
 pub mod clock_popup;
@@ -55,7 +78,15 @@ pub fn init_platform() {
 }
 
 #[cfg(windows)]
-static CRASH_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static CRASH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn log_render_failure(error: &dyn std::fmt::Display) {
+    use std::io::Write;
+    if let Some(mut file) = CRASH_LOG.get() {
+        let _ = writeln!(file, "[GPU] version={} {error}", env!("CARGO_PKG_VERSION"));
+    }
+}
 
 /// Installs a Windows unhandled SEH exception filter that records the exact exception code and
 /// faulting address into `log_path` before termination.
@@ -70,33 +101,35 @@ pub fn install_crash_handler(log_path: std::path::PathBuf) {
             SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
         };
 
-        let _ = CRASH_LOG_PATH.set(log_path);
+        // Avoid allocating paths and opening files on a faulting thread.
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        else {
+            return;
+        };
+        let _ = CRASH_LOG.set(file);
 
         unsafe extern "system" fn seh_filter(info: *const EXCEPTION_POINTERS) -> i32 {
             const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-            if let Some(path) = CRASH_LOG_PATH.get() {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let (code, addr) = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
-                        let rec = &*(*info).ExceptionRecord;
-                        (rec.ExceptionCode.0 as u32, rec.ExceptionAddress as usize)
-                    } else {
-                        (0, 0)
-                    };
-                    let _ = writeln!(
-                        f,
-                        "[SEH] version={} exception=0x{:08X} addr=0x{:016X}",
-                        env!("CARGO_PKG_VERSION"),
-                        code,
-                        addr
-                    );
-                }
+            if let Some(mut f) = CRASH_LOG.get() {
+                let (code, addr) = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+                    let rec = &*(*info).ExceptionRecord;
+                    (rec.ExceptionCode.0 as u32, rec.ExceptionAddress as usize)
+                } else {
+                    (0, 0)
+                };
+                let _ = writeln!(
+                    f,
+                    "[SEH] version={} exception=0x{:08X} addr=0x{:016X}",
+                    env!("CARGO_PKG_VERSION"),
+                    code,
+                    addr
+                );
             }
             EXCEPTION_CONTINUE_SEARCH
         }
@@ -148,7 +181,10 @@ pub fn launch_or_activate(executable: &str, existing_hwnd: Option<u64>) -> Resul
                 SW_SHOWNORMAL,
             );
             if result.0 as isize <= 32 {
-                return Err(Win32Error::Api(format!("ShellExecuteW failed: {}", result.0 as isize)));
+                return Err(Win32Error::Api(format!(
+                    "ShellExecuteW failed: {}",
+                    result.0 as isize
+                )));
             }
         }
         Ok(())
@@ -177,8 +213,11 @@ fn click_target(windows: &[(u64, bool)], foreground: u64) -> Option<(u64, bool)>
     if foreground != 0 && windows.contains(&(foreground, false)) {
         return Some((foreground, true));
     }
-    windows.iter().find(|(_, minimized)| !minimized)
-        .or_else(|| windows.first()).map(|&(hwnd, _)| (hwnd, false))
+    windows
+        .iter()
+        .find(|(_, minimized)| !minimized)
+        .or_else(|| windows.first())
+        .map(|&(hwnd, _)| (hwnd, false))
 }
 
 #[test]
@@ -200,8 +239,8 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow,
-            ShowWindow, SW_MINIMIZE, SW_RESTORE,
+            GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+            SW_MINIMIZE, SW_RESTORE,
         };
 
         if window_hwnds.is_empty() {
@@ -212,10 +251,14 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
         }
 
         unsafe {
-            let windows: Vec<_> = window_hwnds.iter().copied().filter_map(|raw| {
-                let h = HWND(raw as *mut _);
-                (raw != 0 && IsWindowVisible(h).as_bool()).then(|| (raw, IsIconic(h).as_bool()))
-            }).collect();
+            let windows: Vec<_> = window_hwnds
+                .iter()
+                .copied()
+                .filter_map(|raw| {
+                    let h = HWND(raw as *mut _);
+                    (raw != 0 && IsWindowVisible(h).as_bool()).then(|| (raw, IsIconic(h).as_bool()))
+                })
+                .collect();
             let (raw, minimize) = click_target(&windows, GetForegroundWindow().0 as u64)
                 .ok_or_else(|| Win32Error::Api("application window closed".into()))?;
             let hwnd = HWND(raw as *mut _);

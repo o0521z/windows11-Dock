@@ -5,19 +5,8 @@
 pub fn is_fullscreen_app_active() -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::UI::Shell::{
-            SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-        };
-
-        // Never treat `QUNS_BUSY` as exclusive fullscreen: Windows reports `QUNS_BUSY` for
-        // virtual-display streaming clients, screen recorders (PixPin), and desktop overlays.
-        match SHQueryUserNotificationState() {
-            Ok(state) => matches!(
-                state,
-                QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            ),
-            Err(_) => false,
-        }
+        windows::Win32::UI::Shell::SHQueryUserNotificationState()
+            .is_ok_and(|state| notification_is_fullscreen(state.0))
     }
 
     #[cfg(not(windows))]
@@ -117,4 +106,33 @@ fn coverage_counts_only_visible_overlap() {
     assert!(covers_axis(-1000, 0, -980, 0));
     assert!(!covers_axis(-1000, 0, -979, 21));
     assert!(covers_axis(0, 1920, i32::MIN, i32::MAX));
+}
+
+// QUERY_USER_NOTIFICATION_STATE values from shlobj_core.h. BUSY (2)
+// suppresses notifications but does not imply exclusive fullscreen.
+#[cfg(any(windows, test))]
+fn notification_is_fullscreen(state: i32) -> bool {
+    const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+    const QUNS_PRESENTATION_MODE: i32 = 4;
+    matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+}
+
+#[test]
+fn slow_poll_busy_does_not_hide_or_prevent_recovery() {
+    use dock_core::{DockConfig, DockEvent, DockState};
+    let mut dock = DockState::new(DockConfig::default());
+    for (raw, hidden) in [
+        (2, false),
+        (3, true),
+        (2, false),
+        (4, true),
+        (5, false),
+        (0, false),
+        (7, false),
+    ] {
+        dock.apply(DockEvent::FullscreenChanged(notification_is_fullscreen(
+            raw,
+        )));
+        assert_eq!(dock.is_hidden(), hidden);
+    }
 }

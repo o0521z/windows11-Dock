@@ -354,7 +354,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         struct WindowUserState {
             tx: Sender<WindowUiEvent>,
             hit_bounds: Arc<Mutex<HitBounds>>,
-            tracking_leave: bool,
+            tracking_leave: std::cell::Cell<bool>,
         }
 
         fn unpack_xy(lparam: LPARAM) -> (f32, f32) {
@@ -363,7 +363,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
             (x, y)
         }
 
-        unsafe extern "system" fn wnd_proc(
+        unsafe fn wnd_proc(
             hwnd: HWND,
             msg: u32,
             wparam: WPARAM,
@@ -371,7 +371,9 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         ) -> LRESULT {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowUserState;
             if !ptr.is_null() {
-                let state = &mut *ptr;
+                // Retain this dispatch across nested messages, including destruction.
+                std::rc::Rc::increment_strong_count(ptr);
+                let state = std::rc::Rc::from_raw(ptr);
                 match msg {
                     WM_NCHITTEST => {
                         let (sx, sy) = unpack_xy(lparam);
@@ -392,7 +394,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
                         };
                     }
                     WM_MOUSEMOVE => {
-                        if !state.tracking_leave {
+                        if !state.tracking_leave.get() {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                                 dwFlags: TME_LEAVE,
@@ -400,7 +402,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
                                 dwHoverTime: 0,
                             };
                             if TrackMouseEvent(&mut tme).is_ok() {
-                                state.tracking_leave = true;
+                                state.tracking_leave.set(true);
                             }
                         }
                         let (x, y) = unpack_xy(lparam);
@@ -408,7 +410,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
                         return LRESULT(0);
                     }
                     WM_MOUSELEAVE => {
-                        state.tracking_leave = false;
+                        state.tracking_leave.set(false);
                         let _ = state.tx.send(WindowUiEvent::PointerLeft);
                         return LRESULT(0);
                     }
@@ -492,11 +494,11 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
                         return LRESULT(0);
                     }
                     WM_DESTROY => {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_DOCK);
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_SEARCH);
                         let _ = state.tx.send(WindowUiEvent::Closed);
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        drop(Box::from_raw(ptr));
+                        drop(std::rc::Rc::from_raw(ptr));
                         PostQuitMessage(0);
                         return LRESULT(0);
                     }
@@ -512,7 +514,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
 
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
+            lpfnWndProc: guarded_wnd_proc!(wnd_proc),
             hInstance: HINSTANCE(module.0),
             lpszClassName: class_name,
             ..Default::default()
@@ -538,15 +540,15 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
         )
         .map_err(|e| Win32Error::Api(format!("CreateWindowExW: {e}")))?;
 
-        let user_state = Box::new(WindowUserState {
+        let user_state = std::rc::Rc::new(WindowUserState {
             tx,
             hit_bounds: Arc::clone(&hit_bounds),
-            tracking_leave: false,
+            tracking_leave: Default::default(),
         });
-        let ptr = Box::into_raw(user_state);
+        let ptr = std::rc::Rc::into_raw(user_state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-            drop(Box::from_raw(ptr));
+            drop(std::rc::Rc::from_raw(ptr));
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             return Err(Win32Error::Api("failed to attach dock window state".into()));
         }

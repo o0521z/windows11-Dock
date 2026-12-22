@@ -77,16 +77,15 @@ fn main() {
         )
         .init();
 
-    dock_win32::init_platform();
-
     let config_path = resolve_config_path();
-    let crash_log_path = config_path
-        .parent()
-        .map(|d| d.join("crash.log"))
-        .unwrap_or_else(|| PathBuf::from("crash.log"));
+    let crash_log_path = std::env::var_os("APPDATA")
+        .filter(|root| !root.is_empty())
+        .map(|root| PathBuf::from(root).join("Windows11Dock").join("crash.log"))
+        .unwrap_or_else(|| config_path.with_file_name("crash.log"));
     install_panic_logger(crash_log_path.clone());
     dock_win32::install_crash_handler(crash_log_path);
 
+    dock_win32::init_platform();
     let config = DockConfig::load_or_default(&config_path);
     info!(
         path = %config_path.display(),
@@ -299,7 +298,7 @@ fn main() {
             &mut physics,
             &mut left_widgets,
             &mut right_widgets,
-            &mut *renderer,
+            renderer,
             initial_frame,
             &config_path,
         );
@@ -641,7 +640,7 @@ fn run_event_loop(
     physics: &mut MagnificationEngine,
     left_widgets: &mut [Box<dyn Widget>],
     right_widgets: &mut [Box<dyn Widget>],
-    renderer: &mut dyn dock_render::DockRenderer,
+    renderer: Box<dyn dock_render::DockRenderer>,
     last_frame: DockLayoutFrame,
     config_path: &PathBuf,
 ) {
@@ -678,11 +677,11 @@ fn run_event_loop(
                 .name("dock-ime".into())
                 .spawn(move || {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-                    let label = dock_win32::sysinfo::current_input_method_label(dock);
-                    if ime_tx.send(label).is_err() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
+                        let label = dock_win32::sysinfo::current_input_method_label(dock);
+                        if ime_tx.send(label).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
                     }));
                 });
         }
@@ -709,6 +708,8 @@ fn run_event_loop(
         let mut preview_due: Option<Instant> = None;
         let mut preview_visible = false;
         let mut retry_frame = false;
+        let mut renderer = renderer;
+        let mut failed_frames = 0u32;
         let mut needs_redraw = true;
         let mut current_search_results: Vec<SearchResult> = Vec::new();
 
@@ -1879,6 +1880,31 @@ fn run_event_loop(
                 ) {
                     retry_frame = true;
                     warn!(%err, "render frame failed");
+                    failed_frames += 1;
+                    // Retrying Present on a removed device never recovers.
+                    if failed_frames == 3 {
+                        dock_win32::log_render_failure(&err);
+                        // A HWND can have only one topmost DirectComposition target.
+                        drop(renderer);
+                        match create_renderer(
+                            window.raw_hwnd,
+                            window.width as u32,
+                            window.height as u32,
+                        ) {
+                            Ok(new) => renderer = new,
+                            Err(err) => {
+                                dock_win32::log_render_failure(&err);
+                                return;
+                            }
+                        }
+                    }
+                    if failed_frames >= 10 {
+                        dock_win32::log_render_failure(&err);
+                        warn!("persistent render failure, restoring native taskbar");
+                        return;
+                    }
+                } else {
+                    failed_frames = 0;
                 }
                 let tighten = expand_for_mag
                     && state.hovered_item.is_none()

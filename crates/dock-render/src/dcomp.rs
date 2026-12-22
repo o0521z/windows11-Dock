@@ -398,14 +398,11 @@ impl DockRenderer for DCompRenderer {
                 .CreateSolidColorBrush(&rgba([1.0, 1.0, 1.0, 0.98]), None)
                 .map_err(|e| RenderError::Present(format!("badge text brush: {e}")))?;
 
-            ctx.BeginDraw();
-
-            ctx.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+            // Complete fallible resource creation before starting a draw pair.
+            let begin_frame = || {
+                ctx.BeginDraw();
+                ctx.Clear(Some(&rgba([0.0; 4])));
+            };
 
             // 0. When a maximized/fullscreen app is active, collapse the dock into a sleek
             //    bottom-center wake indicator bar (clickable to reveal the dock).
@@ -427,6 +424,7 @@ impl DockRenderer for DCompRenderer {
                     )
                     .map_err(|e| RenderError::Present(format!("wake bar brush: {e}")))?;
 
+                begin_frame();
                 let halo_rect = D2D_RECT_F {
                     left: wp.left - expand_x - 2.0,
                     top: wp.top - expand_y - 1.5,
@@ -494,6 +492,7 @@ impl DockRenderer for DCompRenderer {
                 return Ok(());
             }
 
+            begin_frame();
             // 1. Draw glass background: either unified pill OR Astradock-style separate zone capsules.
             if appearance.separate_blocks && !layout.blocks.is_empty() {
                 let r = corner_radius.min(16.0);
