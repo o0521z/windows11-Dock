@@ -217,7 +217,14 @@ pub fn search_spotlight(
     }
     results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
     let mut seen = std::collections::HashSet::new();
-    results.retain(|r| seen.insert((r.title.to_lowercase(), std::mem::discriminant(&r.kind))));
+    results.retain(|r| {
+        let key = match &r.kind {
+            SearchResultKind::LocalFile { path } => path.clone(),
+            SearchResultKind::RunningWindow { hwnd } => hwnd.to_string(),
+            _ => r.title.to_lowercase(),
+        };
+        seen.insert((key, std::mem::discriminant(&r.kind)))
+    });
     results.truncate(limit);
     results
 }
@@ -248,6 +255,9 @@ pub fn try_eval_math(input: &str) -> Option<String> {
     skip_ws(bytes, &mut pos);
     if pos != bytes.len() || !val.is_finite() {
         return None;
+    }
+    if val != 0.0 && val.abs() < 1e-6 {
+        return Some(val.to_string());
     }
     if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
         Some(format!("{}", val.round() as i64))
@@ -295,7 +305,7 @@ fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
             Some(b'/') => {
                 *pos += 1;
                 let rhs = parse_factor(b, pos)?;
-                if rhs.abs() < 1e-15 {
+                if rhs == 0.0 {
                     return None;
                 }
                 lhs /= rhs
@@ -438,6 +448,8 @@ mod tests {
         assert_eq!(try_eval_math("(24 + 16) / 2"), Some("20".into()));
         assert_eq!(try_eval_math("1 / 0"), None);
         assert_eq!(try_eval_math("42"), None);
+        assert_eq!(try_eval_math("1/10000000"), Some("0.0000001".into()));
+        assert_eq!(try_eval_math("（24+6）÷3×2"), Some("20".into()));
         let state = DockState::new(DockConfig::default());
         let index = SearchIndex {
             apps: vec![IndexedEntry {

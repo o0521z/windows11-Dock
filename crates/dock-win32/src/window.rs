@@ -138,7 +138,7 @@ impl DockWindowHandle {
     }
 
     pub fn monitor_bottom_y(&self) -> i32 {
-        self.origin_y.saturating_add(self.height)
+        self.monitor.top.saturating_add(self.monitor.height)
     }
 
     pub fn current_monitor_rect(&self) -> MonitorRect {
@@ -318,7 +318,7 @@ pub fn create_dock_window(surface_height: i32) -> Result<DockWindowHandle, Win32
     let (tx, rx) = mpsc::channel();
     let hit_bounds = Arc::new(Mutex::new(HitBounds::default()));
     let monitor = primary_monitor_rect();
-    let (origin_x, origin_y, width, surface_height) = compact_rect(monitor, 450, surface_height)
+    let (origin_x, origin_y, width, surface_height) = compact_rect(monitor, 450, surface_height, 0)
         .ok_or_else(|| Win32Error::Api("invalid primary monitor bounds".into()))?;
 
     #[cfg(windows)]

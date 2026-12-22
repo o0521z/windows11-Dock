@@ -46,15 +46,28 @@ impl ImeSwitcherPopup {
                     Rc::increment_strong_count(ptr);
                     let state = Rc::from_raw(ptr);
 
+                    let x = lparam.0 as i16 as i32;
                     let y = (lparam.0 >> 16) as i16 as i32;
                     match msg {
                         WM_ERASEBKGND => return LRESULT(1),
+                        WM_MOUSEWHEEL => {
+                            let mut st = state.borrow_mut();
+                            st.offset = if (wparam.0 >> 16) as i16 > 0 {
+                                st.offset.saturating_sub(1)
+                            } else {
+                                (st.offset + 1).min(st.layouts.len().saturating_sub(st.capacity))
+                            };
+                            st.hovered = None;
+                            drop(st);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            return LRESULT(0);
+                        }
                         WM_MOUSEMOVE => {
                             let (nt, changed) = {
                                 let mut st = state.borrow_mut();
                                 let nt = !st.tracking_leave;
                                 st.tracking_leave = true;
-                                let hit = st.hit_row(y);
+                                let hit = st.hit_row(x, y);
                                 let ch = hit != st.hovered;
                                 st.hovered = hit;
                                 (nt, ch)
@@ -95,13 +108,19 @@ impl ImeSwitcherPopup {
                         WM_LBUTTONUP => {
                             let picked = {
                                 let st = state.borrow();
-                                st.hit_row(y)
-                                    .map(|row| (row, st.target_hwnd, st.layouts.get(row).cloned()))
+                                st.hit_row(x, y).map(|row| {
+                                    (
+                                        row,
+                                        st.target_hwnd,
+                                        st.target_pid,
+                                        st.page().get(row).cloned(),
+                                    )
+                                })
                             };
                             let _ = ShowWindow(hwnd, SW_HIDE);
-                            if let Some((row, target_hwnd, maybe_layout)) = picked {
+                            if let Some((row, target_hwnd, pid, maybe_layout)) = picked {
                                 if let Some(layout) = maybe_layout {
-                                    apply_keyboard_layout(target_hwnd, layout.hkl);
+                                    apply_keyboard_layout(target_hwnd, pid, layout.hkl);
                                 } else if row == usize::MAX {
                                     crate::sysinfo::open_input_method_switcher();
                                 }
@@ -124,7 +143,7 @@ impl ImeSwitcherPopup {
                                 return LRESULT(0);
                             }
 
-                            let scale = st.scale.clamp(1.0, 4.0);
+                            let scale = st.scale;
                             let sc = |v: i32| ((v as f32) * scale).round() as i32;
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.is_invalid() {
@@ -235,7 +254,7 @@ impl ImeSwitcherPopup {
                                             COLORREF(0x00666B75)
                                         };
                                         text("输入法切换", 14, 8, 214, 28, 11, 600, muted, DT_LEFT);
-                                        for (i, item) in st.layouts.iter().enumerate() {
+                                        for (i, item) in st.page().iter().enumerate() {
                                             let top = ROW_START_Y + i as i32 * ROW_H;
                                             text(
                                                 &item.badge,
@@ -274,7 +293,7 @@ impl ImeSwitcherPopup {
                                             }
                                         }
                                         let footer_y =
-                                            ROW_START_Y + st.layouts.len() as i32 * ROW_H + 4;
+                                            ROW_START_Y + st.page().len() as i32 * ROW_H + 4;
                                         text(
                                             "切换下一输入法 (Win + Space)",
                                             14,
@@ -422,16 +441,10 @@ impl ImeSwitcherPopup {
         #[cfg(windows)]
         unsafe {
             use std::ffi::c_void;
-            use windows::{
-                core::{w, PCWSTR},
-                Win32::{
-                    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-                    Graphics::{Dwm::*, Gdi::*},
-                    System::LibraryLoader::GetModuleHandleW,
-                    UI::{
-                        Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
-                    },
-                },
+            use windows::Win32::{
+                Foundation::HWND,
+                Graphics::{Dwm::*, Gdi::InvalidateRect},
+                UI::WindowsAndMessaging::*,
             };
 
             let fg = GetForegroundWindow();
@@ -440,12 +453,27 @@ impl ImeSwitcherPopup {
             } else {
                 0
             };
+            let mut pid = 0;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
             let layouts = enumerate_ime_layouts(target_hwnd);
+            if layouts.is_empty() || target_hwnd == 0 || pid == 0 || pid == std::process::id() {
+                crate::sysinfo::open_input_method_switcher();
+                return;
+            }
+            let dpi = crate::tray_popup::monitor_scale(anchor_x, anchor_y);
+            let available = anchor_y
+                .saturating_sub(monitor.top)
+                .saturating_sub(8 + (12. * dpi).round() as i32)
+                .clamp(1, 4096);
+            let capacity = (((available as f32 / dpi) as i32 - 70) / ROW_H).clamp(1, 12) as usize;
             let logical_w = 228.;
-            let logical_h = (ROW_START_Y + layouts.len() as i32 * ROW_H + 36) as f32;
+            let logical_h = (ROW_START_Y + layouts.len().min(capacity) as i32 * ROW_H + 36) as f32;
 
             let hwnd = HWND(self.hwnd as *mut _);
-            let scale = crate::tray_popup::monitor_scale(anchor_x, anchor_y).min(4.);
+            let scale = dpi.min(crate::tray_popup::fit_scale(
+                (228, logical_h as i32),
+                (monitor.width.saturating_sub(16).max(1), available),
+            ));
             let sc = |v: f32| (v * scale).round() as i32;
             let (left, w) =
                 crate::tray_popup::axis(monitor.left, monitor.width, anchor_x, sc(logical_w), true);
@@ -458,6 +486,13 @@ impl ImeSwitcherPopup {
             );
             {
                 let mut st = self.state.borrow_mut();
+                st.target_pid = pid;
+                st.capacity = capacity;
+                st.offset = layouts
+                    .iter()
+                    .position(|l| l.active)
+                    .unwrap_or(0)
+                    .min(layouts.len().saturating_sub(capacity));
                 st.layouts = layouts;
                 st.target_hwnd = target_hwnd;
                 st.hovered = None;
@@ -525,13 +560,16 @@ pub struct ImeLayoutOption {
     pub name: String,
     pub active: bool,
 }
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const ROW_START_Y: i32 = 34;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const ROW_H: i32 = 34;
 #[cfg(windows)]
 #[derive(Clone, Default)]
 struct ImePopupState {
+    target_pid: u32,
+    offset: usize,
+    capacity: usize,
     layouts: Vec<ImeLayoutOption>,
     target_hwnd: usize,
     dark: bool,
@@ -542,20 +580,36 @@ struct ImePopupState {
 }
 #[cfg(windows)]
 impl ImePopupState {
-    fn hit_row(&self, py: i32) -> Option<usize> {
-        let ly = (py as f32 / self.scale.max(1.)).round() as i32;
-        if ly >= ROW_START_Y {
-            let idx = ((ly - ROW_START_Y) / ROW_H) as usize;
-            if idx < self.layouts.len() {
-                return Some(idx);
-            }
-            let footer_y = ROW_START_Y + self.layouts.len() as i32 * ROW_H + 4;
-            if ly >= footer_y && ly <= footer_y + 26 {
-                return Some(usize::MAX);
-            }
-        }
-        None
+    fn page(&self) -> &[ImeLayoutOption] {
+        &self.layouts[self.offset.min(self.layouts.len())
+            ..(self.offset + self.capacity).min(self.layouts.len())]
     }
+    fn hit_row(&self, x: i32, y: i32) -> Option<usize> {
+        layout_hit(self.scale, self.page().len(), x, y)
+    }
+}
+#[cfg(any(windows, test))]
+fn layout_hit(scale: f32, count: usize, x: i32, y: i32) -> Option<usize> {
+    let sc = |v: i32| (v as f32 * scale).round() as i32;
+    if !(sc(8)..sc(8) + sc(228) - sc(16)).contains(&x) {
+        return None;
+    }
+    for i in 0..count {
+        let top = sc(ROW_START_Y + i as i32 * ROW_H);
+        if (top..top + sc(ROW_H - 4)).contains(&y) {
+            return Some(i);
+        }
+    }
+    let footer = sc(ROW_START_Y + count as i32 * ROW_H + 4);
+    (footer..footer + sc(24)).contains(&y).then_some(usize::MAX)
+}
+#[test]
+fn layout_gaps_are_inert() {
+    assert_eq!(layout_hit(1.5, 2, 12, 51), Some(0));
+    assert_eq!(layout_hit(1.5, 2, 11, 51), None);
+    assert_eq!(layout_hit(1.5, 2, 12, 96), None);
+    assert_eq!(layout_hit(1.5, 2, 12, 102), Some(1));
+    assert_eq!(layout_hit(1.5, 2, 12, 159), Some(usize::MAX));
 }
 #[cfg(windows)]
 fn paint_ime_bg(buf: &mut [u8], bw: usize, bh: usize, scale: f32, st: &ImePopupState) {
@@ -578,7 +632,7 @@ fn paint_ime_bg(buf: &mut [u8], bw: usize, bh: usize, scale: f32, st: &ImePopupS
     for px in buf.chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
     }
-    for (i, item) in st.layouts.iter().enumerate() {
+    for (i, item) in st.page().iter().enumerate() {
         let top = ROW_START_Y + i as i32 * ROW_H;
         if st.hovered == Some(i) || item.active {
             fill_rr(
@@ -598,7 +652,7 @@ fn paint_ime_bg(buf: &mut [u8], bw: usize, bh: usize, scale: f32, st: &ImePopupS
             );
         }
     }
-    let footer_y = ROW_START_Y + st.layouts.len() as i32 * ROW_H + 4;
+    let footer_y = ROW_START_Y + st.page().len() as i32 * ROW_H + 4;
     if st.hovered == Some(usize::MAX) {
         fill_rr(
             buf,
@@ -679,25 +733,26 @@ fn enumerate_ime_layouts(target_hwnd: usize) -> Vec<ImeLayoutOption> {
         if count <= 0 {
             return Vec::new();
         }
-        let mut hkls = vec![HKL::default(); count.min(16) as usize];
+        let mut hkls = vec![HKL::default(); count.min(256) as usize];
         let got = GetKeyboardLayoutList(Some(&mut hkls)).max(0) as usize;
         hkls.truncate(got);
         hkls.into_iter()
+            .filter(|h| !h.0.is_null())
             .map(|h| {
                 let raw = h.0 as usize;
                 let lang_id = raw as u16;
                 let primary = lang_id & 0x3ff;
-                let (badge, name) = match primary {
+                let (badge, name): (String, String) = match primary {
                     4 => (
                         "中".into(),
                         if lang_id == 0x0404 {
                             "中文 (繁体)"
                         } else {
-                            "中文 (简体 / 拼音)"
+                            "中文"
                         }
                         .into(),
                     ),
-                    9 => ("英".into(), "English (美式键盘)".into()),
+                    9 => ("英".into(), "English".into()),
                     17 => ("日".into(), "日本語 (IME)".into()),
                     18 => ("한".into(), "한국어 (IME)".into()),
                     _ => (
@@ -708,7 +763,7 @@ fn enumerate_ime_layouts(target_hwnd: usize) -> Vec<ImeLayoutOption> {
                 ImeLayoutOption {
                     hkl: raw,
                     badge,
-                    name,
+                    name: format!("{name} · {:08X}", raw as u32),
                     active: raw == active_hkl,
                 }
             })
@@ -716,17 +771,39 @@ fn enumerate_ime_layouts(target_hwnd: usize) -> Vec<ImeLayoutOption> {
     }
 }
 #[cfg(windows)]
-fn apply_keyboard_layout(target_hwnd: usize, hkl: usize) {
+fn apply_keyboard_layout(target_hwnd: usize, pid: u32, hkl: usize) {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         UI::WindowsAndMessaging::*,
     };
     unsafe {
         let h = HWND(target_hwnd as *mut _);
-        if target_hwnd != 0 && IsWindow(Some(h)).as_bool() {
-            let _ = SetForegroundWindow(h);
+        if !crate::window_matches_process(target_hwnd as u64, pid) {
+            return;
+        }
+        let _ = SetForegroundWindow(h);
+        if GetForegroundWindow() != h {
+            return;
+        }
+        if enumerate_ime_layouts(target_hwnd)
+            .iter()
+            .any(|l| l.hkl == hkl)
+        {
+            let tid = GetWindowThreadProcessId(h, None);
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let dest = if tid != 0
+                && GetGUIThreadInfo(tid, &mut gui).is_ok()
+                && crate::window_matches_process(gui.hwndFocus.0 as u64, pid)
+            {
+                gui.hwndFocus
+            } else {
+                h
+            };
             if PostMessageW(
-                Some(h),
+                Some(dest),
                 WM_INPUTLANGCHANGEREQUEST,
                 WPARAM(0),
                 LPARAM(hkl as isize),

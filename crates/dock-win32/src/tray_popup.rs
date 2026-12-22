@@ -57,6 +57,8 @@ pub struct TrayDrawerPopup {
     hwnd: usize,
     #[cfg(windows)]
     state: Rc<RefCell<DrawerState>>,
+    #[cfg(windows)]
+    highres_cache: HashMap<String, Option<Rc<dock_core::IconBitmap>>>,
     visible: bool,
 }
 
@@ -328,7 +330,7 @@ impl TrayDrawerPopup {
                                             );
                                         } else {
                                             for (idx, icon) in st.page().iter().enumerate() {
-                                                if icon.icon.is_none() {
+                                                if st.page_display_icon(idx).is_none() {
                                                     let (cx, cy) = cell_origin(idx);
                                                     let ch = icon
                                                         .tooltip
@@ -493,6 +495,7 @@ impl TrayDrawerPopup {
             Ok(Self {
                 hwnd: hwnd.0 as usize,
                 state,
+                highres_cache: HashMap::new(),
                 visible: false,
             })
         }
@@ -538,7 +541,7 @@ impl TrayDrawerPopup {
         }
         let (x, y, m, dark) = {
             let st = self.state.borrow();
-            if st.icons == icons {
+            if *st.icons == icons {
                 return;
             }
             let Some((x, y, m)) = st.anchor else {
@@ -613,7 +616,56 @@ impl TrayDrawerPopup {
                 (logical.1 as f32 * scale).round() as i32,
                 false,
             );
+            // Shell icon extraction can pump window messages. Keep RefCell borrows out of COM.
             let showing = self.is_visible();
+            let mut pid_counts: HashMap<u32, usize> = HashMap::new();
+            for entry in &icons {
+                if entry.owner_pid != 0 {
+                    *pid_counts.entry(entry.owner_pid).or_default() += 1;
+                }
+            }
+            let mut display_icons = Vec::with_capacity(icons.len());
+            for entry in &icons {
+                let raw_dim = entry
+                    .icon
+                    .as_ref()
+                    .map(|b| b.width.max(b.height))
+                    .unwrap_or(0);
+                let mut upgraded = None;
+                if raw_dim <= 24
+                    && entry.owner_pid != 0
+                    && pid_counts.get(&entry.owner_pid) == Some(&1)
+                    && crate::window_matches_process(entry.hwnd, entry.owner_pid)
+                {
+                    if let Some(exe) = process_exe_path(entry.owner_pid) {
+                        if !is_shared_system_host(&exe) {
+                            let key = exe.to_ascii_lowercase();
+                            if self.highres_cache.len() >= 128
+                                && !self.highres_cache.contains_key(&key)
+                            {
+                                self.highres_cache.clear();
+                            }
+                            upgraded = self
+                                .highres_cache
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    crate::icons::extract_app_icon(&exe, 128)
+                                        .filter(|bmp| {
+                                            bmp.width > raw_dim
+                                                && bmp.width <= 256
+                                                && bmp.height <= 256
+                                        })
+                                        .map(Rc::new)
+                                })
+                                .clone();
+                        }
+                    }
+                }
+                display_icons.push(upgraded);
+            }
+            if showing && !self.is_visible() {
+                return;
+            }
             {
                 let mut st = self.state.borrow_mut();
                 if !showing {
@@ -635,38 +687,7 @@ impl TrayDrawerPopup {
                 st.logical = logical;
                 st.physical = (w, h);
                 st.anchor = Some((anchor_x, anchor_y, monitor));
-                let mut pid_counts: HashMap<u32, usize> = HashMap::new();
-                for entry in &icons {
-                    if entry.owner_pid != 0 {
-                        *pid_counts.entry(entry.owner_pid).or_default() += 1;
-                    }
-                }
-                let mut display_icons = Vec::with_capacity(icons.len());
-                for entry in &icons {
-                    let raw_dim = entry
-                        .icon
-                        .as_ref()
-                        .map(|b| b.width.max(b.height))
-                        .unwrap_or(0);
-                    let mut upgraded = None;
-                    if raw_dim <= 24
-                        && entry.owner_pid != 0
-                        && pid_counts.get(&entry.owner_pid) == Some(&1)
-                        && crate::window_matches_process(entry.hwnd, entry.owner_pid)
-                    {
-                        if let Some(exe) = process_exe_path(entry.owner_pid) {
-                            if !is_shared_system_host(&exe) {
-                                upgraded = st
-                                    .highres_cache
-                                    .entry(exe.to_ascii_lowercase())
-                                    .or_insert_with(|| crate::icons::extract_app_icon(&exe, 128))
-                                    .clone();
-                            }
-                        }
-                    }
-                    display_icons.push(upgraded.or_else(|| entry.icon.clone()));
-                }
-                st.icons = icons;
+                st.icons = Rc::new(icons);
                 st.display_icons = display_icons;
                 st.dark = dark;
             }
@@ -788,9 +809,9 @@ struct DrawerState {
     physical: (i32, i32),
     offset: usize,
     capacity: usize,
-    icons: Vec<TrayIconEntry>,
-    display_icons: Vec<Option<dock_core::IconBitmap>>,
-    highres_cache: HashMap<String, Option<dock_core::IconBitmap>>,
+    icons: Rc<Vec<TrayIconEntry>>,
+    display_icons: Vec<Option<Rc<dock_core::IconBitmap>>>,
+
     hovered: Option<usize>,
     dark: bool,
     tracking_leave: bool,
@@ -811,7 +832,7 @@ impl DrawerState {
         let abs = self.offset.saturating_add(page_idx);
         self.display_icons
             .get(abs)
-            .and_then(|o| o.as_ref())
+            .and_then(|o| o.as_deref())
             .or_else(|| self.icons.get(abs).and_then(|e| e.icon.as_ref()))
     }
     fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
@@ -839,6 +860,41 @@ unsafe fn client_to_screen(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i3
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut pt);
     (pt.x, pt.y)
+}
+
+#[cfg(any(windows, test))]
+fn tray_draw_size(src: usize, target: usize, cell: usize, scale: f32) -> usize {
+    if src == 0 || src > 20 || src >= target {
+        return target;
+    }
+    let multiple = if src == 16 {
+        if scale < 1.5 {
+            1
+        } else {
+            2
+        }
+    } else {
+        target / src
+    };
+    src * multiple.min(cell.saturating_sub(4) / src).max(1)
+}
+
+#[test]
+fn tray_native_sizes_and_fractional_box_filter() {
+    for (scale, expected) in [(1.0, 16), (1.25, 16), (1.5, 32), (2.0, 32)] {
+        assert_eq!(
+            tray_draw_size(16, (26.0_f32 * scale).round() as usize, 84, scale),
+            expected
+        );
+    }
+    let bmp = dock_core::IconBitmap {
+        width: 3,
+        height: 1,
+        premultiplied_bgra: vec![0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255],
+    };
+    let mut dst = [0; 16];
+    blit_premul_scaled(&mut dst, 2, 2, &bmp, 0, 0, 2);
+    assert_eq!(dst.as_slice(), [0, 0, 85, 255].repeat(4));
 }
 
 /// Software-composites crisp rounded hover pills and high-DPI bilinear/area-filtered BGRA icons
@@ -896,12 +952,7 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, scale: f32, 
 
         if let Some(bmp) = st.page_display_icon(idx) {
             let src_dim = bmp.width.max(bmp.height) as usize;
-            let draw_dim = if src_dim > 0 && src_dim <= 20 && icon_px > src_dim {
-                let mult = (icon_px / src_dim).max(1);
-                (src_dim * mult).min(cell_px.saturating_sub(4)).max(src_dim)
-            } else {
-                icon_px
-            };
+            let draw_dim = tray_draw_size(src_dim, icon_px, cell_px, scale);
             let ix = cx_px + cell_px.saturating_sub(draw_dim) / 2;
             let iy = cy_px + cell_px.saturating_sub(draw_dim) / 2;
             blit_premul_scaled(buf, width, height, bmp, ix, iy, draw_dim);

@@ -199,7 +199,7 @@ pub(crate) unsafe fn hicon_to_bitmap_native(
             && bm.bmWidth > 0
         {
             native_dim = if color {
-                bm.bmWidth.max(bm.bmHeight.abs())
+                bm.bmWidth.max(bm.bmHeight.saturating_abs())
             } else {
                 bm.bmWidth
             };
@@ -260,12 +260,41 @@ pub(crate) unsafe fn hicon_to_bitmap(
 
     std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
     let old = SelectObject(hdc, HGDIOBJ(hbm.0));
-    let drawn = DrawIconEx(hdc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
+    let drawn =
+        !old.is_invalid() && DrawIconEx(hdc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL).is_ok();
     let _ = SelectObject(hdc, old);
 
     let result = if drawn && windows::Win32::Graphics::Gdi::GdiFlush().as_bool() {
-        let pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec();
-        IconBitmap::from_straight_bgra(dim as u32, dim as u32, pixels)
+        let mut pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec();
+        // Legacy icons carry transparency in a separate AND mask.
+        if pixels.chunks_exact(4).all(|px| px[3] == 0) {
+            use windows::Win32::UI::WindowsAndMessaging::DI_MASK;
+            let prev = SelectObject(hdc, HGDIOBJ(hbm.0));
+            if !prev.is_invalid() {
+                let ok = DrawIconEx(hdc, 0, 0, hicon, dim, dim, 0, None, DI_MASK).is_ok();
+                let _ = SelectObject(hdc, prev);
+                if ok && windows::Win32::Graphics::Gdi::GdiFlush().as_bool() {
+                    let mask = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len);
+                    for (px, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                        if m[0] == 0 {
+                            px[3] = 255;
+                        } else {
+                            px.fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        // DrawIconEx blends an alpha icon onto transparent black, which already
+        // produces premultiplied pixels. Avoid darkening antialiased edges twice.
+        pixels
+            .chunks_exact(4)
+            .any(|px| px[3] != 0)
+            .then_some(IconBitmap {
+                width: dim as u32,
+                height: dim as u32,
+                premultiplied_bgra: pixels,
+            })
     } else {
         None
     };
@@ -364,7 +393,7 @@ pub fn extract_app_icon(executable_path: &str, size: i32) -> Option<IconBitmap> 
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bmp as *mut BITMAP as *mut c_void),
         );
-        if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+        if got == 0 || !(1..=4096).contains(&bmp.bmWidth) || !(1..=4096).contains(&bmp.bmHeight) {
             let _ = DeleteObject(HGDIOBJ(hbitmap.0));
             return None;
         }
@@ -410,7 +439,7 @@ pub fn extract_app_icon(executable_path: &str, size: i32) -> Option<IconBitmap> 
         let _ = DeleteDC(hdc);
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
 
-        if lines == 0 {
+        if lines != h as i32 {
             return None;
         }
 

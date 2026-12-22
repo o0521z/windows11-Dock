@@ -16,6 +16,7 @@ pub enum LauncherKeyOutcome {
     Consumed,
     Event(LauncherEvent),
 }
+#[cfg(any(windows, test))]
 const LOGICAL_W: i32 = 640;
 const BAR_H: i32 = 58;
 const ROW_H: i32 = 46;
@@ -56,7 +57,15 @@ pub fn scan_spotlight_index() -> SearchIndex {
                 break;
             }
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = entry.metadata() else { continue };
+            #[cfg(windows)]
+            if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+                continue;
+            }
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk_apps(&path, depth + 1, out, seen, subtitle);
                 continue;
             }
@@ -83,7 +92,10 @@ pub fn scan_spotlight_index() -> SearchIndex {
             if seen.insert(lower) {
                 out.push(IndexedEntry {
                     name: name.into(),
-                    path: path.to_string_lossy().into(),
+                    path: match path.to_str() {
+                        Some(s) => s.to_owned(),
+                        None => continue,
+                    },
                     subtitle: subtitle.into(),
                     is_file: false,
                 });
@@ -139,7 +151,10 @@ pub fn scan_spotlight_index() -> SearchIndex {
                 }
                 files.push(IndexedEntry {
                     name: fname.into(),
-                    path: path.to_string_lossy().into(),
+                    path: match path.to_str() {
+                        Some(s) => s.to_owned(),
+                        None => continue,
+                    },
                     subtitle: label.into(),
                     is_file: true,
                 });
@@ -148,34 +163,40 @@ pub fn scan_spotlight_index() -> SearchIndex {
     }
     SearchIndex { apps, files }
 }
-pub fn copy_text_to_clipboard(text: &str) -> bool {
+pub fn copy_text_to_clipboard(owner: usize, text: &str) -> bool {
     #[cfg(not(windows))]
     {
-        let _ = text;
+        let _ = (owner, text);
         false
     }
     #[cfg(windows)]
     unsafe {
         use windows::Win32::{
-            Foundation::HANDLE,
+            Foundation::{GlobalFree, HANDLE, HWND},
             System::{
                 DataExchange::*,
-                Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+                Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
                 Ole::CF_UNICODETEXT,
             },
         };
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * 2;
-        if OpenClipboard(None).is_err() {
+        if owner == 0 || text.contains('\0') {
             return false;
         }
-        let _ = EmptyClipboard();
         let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
             let dst = GlobalLock(hmem);
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst.cast::<u16>(), wide.len());
                 let _ = GlobalUnlock(hmem);
-                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                if OpenClipboard(Some(HWND(owner as *mut _))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                    return false;
+                }
+                let transferred = EmptyClipboard().is_ok()
+                    && SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+                let _ = CloseClipboard();
+                if transferred {
                     true
                 } else {
                     let _ = GlobalFree(Some(hmem));
@@ -188,7 +209,6 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         } else {
             false
         };
-        let _ = CloseClipboard();
         ok
     }
 }
@@ -363,7 +383,7 @@ impl QuickSearchPopup {
                                 return LRESULT(0);
                             }
 
-                            let scale = st.scale.clamp(1.0, 4.0);
+                            let scale = st.scale;
                             let sc = |v: i32| ((v as f32) * scale).round() as i32;
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.is_invalid() {
@@ -583,7 +603,7 @@ impl QuickSearchPopup {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name,
                 w!("Windows11DockSpotlight"),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
                 LOGICAL_W,
@@ -700,23 +720,27 @@ impl QuickSearchPopup {
         unsafe {
             use std::ffi::c_void;
             use windows::{
-                core::{w, PCWSTR},
+                core::w,
                 Win32::{
-                    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+                    Foundation::{LPARAM, WPARAM},
                     Graphics::{Dwm::*, Gdi::*},
-                    System::LibraryLoader::GetModuleHandleW,
-                    UI::{
-                        Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
-                    },
+                    UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
                 },
             };
 
+            let _ = self.poll_events();
             let hwnd = self.popup_hwnd;
             let scale = crate::tray_popup::monitor_scale(
                 monitor.left.saturating_add(monitor.width / 2),
                 monitor.top.saturating_add(monitor.height / 4),
             )
-            .min(4.);
+            .min(crate::tray_popup::fit_scale(
+                (LOGICAL_W, spotlight_logical_height(MAX_VISIBLE_ROWS)),
+                (
+                    monitor.width.saturating_sub(24).max(1),
+                    monitor.height.saturating_sub(32).max(1),
+                ),
+            ));
             let sc = |v: i32| (v as f32 * scale).round() as i32;
             {
                 let mut st = self.state.borrow_mut();
@@ -727,6 +751,8 @@ impl QuickSearchPopup {
                 st.hovered_row = None;
                 st.hovered_cat = None;
                 st.category = SearchCategory::All;
+                st.tracking_leave = false;
+                drop(st);
                 let new_font = CreateFontW(
                     -sc(18).max(14),
                     0,
@@ -749,6 +775,7 @@ impl QuickSearchPopup {
                     Some(WPARAM(new_font.0 as usize)),
                     Some(LPARAM(1)),
                 );
+                let mut st = self.state.borrow_mut();
                 if st.edit_font_raw != 0 {
                     let _ = DeleteObject(HGDIOBJ(st.edit_font_raw as *mut _));
                 }
@@ -769,13 +796,24 @@ impl QuickSearchPopup {
                 std::mem::size_of::<u32>() as u32,
             );
 
+            let _ = SendMessageW(self.edit_hwnd, 0xc5, Some(WPARAM(4096)), None);
             let _ = SetWindowTextW(self.edit_hwnd, w!(""));
             let _ = MoveWindow(self.edit_hwnd, sc(48), sc(16), sc(348), sc(28), true);
             let logical_h = spotlight_logical_height(self.state.borrow().results.len());
             let pw = sc(LOGICAL_W).min(monitor.width.saturating_sub(24).max(200));
-            let ph = sc(logical_h).min(monitor.height.saturating_sub(48).max(sc(BAR_H)));
-            let x = monitor.left + (monitor.width - pw) / 2;
-            let y = monitor.top + (monitor.height / 5).max(48);
+            let ph = sc(logical_h).min(monitor.height.saturating_sub(32).max(sc(BAR_H)));
+            let x = monitor
+                .left
+                .saturating_add(monitor.width.saturating_sub(pw) / 2);
+            let y = monitor.top.saturating_add(
+                (monitor.height / 5)
+                    .min(
+                        monitor
+                            .height
+                            .saturating_sub(sc(spotlight_logical_height(MAX_VISIBLE_ROWS)) + 16),
+                    )
+                    .max(0),
+            );
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -801,16 +839,15 @@ impl QuickSearchPopup {
             let (pw, ph) = {
                 let mut st = self.state.borrow_mut();
                 st.results = results.iter().take(MAX_VISIBLE_ROWS).cloned().collect();
-                if st.selected >= st.results.len() {
-                    st.selected = 0;
-                }
-                let scale = st.scale.clamp(1., 4.);
+                st.hovered_row = None;
+                st.selected = 0;
+                let scale = st.scale;
                 let logical_h = spotlight_logical_height(st.results.len());
                 (
                     ((LOGICAL_W as f32 * scale).round() as i32)
                         .min(st.monitor.width.saturating_sub(24).max(200)),
                     ((logical_h as f32 * scale).round() as i32)
-                        .min(st.monitor.height.saturating_sub(48).max(58)),
+                        .min(st.monitor.height.saturating_sub(32).max(58)),
                 )
             };
             if self.visible {
@@ -848,6 +885,18 @@ impl QuickSearchPopup {
             || (msg_hwnd != self.popup_hwnd && msg_hwnd != self.edit_hwnd)
         {
             return LauncherKeyOutcome::PassThrough;
+        }
+        // Let the native edit control handle candidate selection during IME composition.
+        unsafe {
+            use windows::Win32::UI::Input::Ime::*;
+            let context = ImmGetContext(self.edit_hwnd);
+            if !context.0.is_null() {
+                let composing = ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) > 0;
+                let _ = ImmReleaseContext(self.edit_hwnd, context);
+                if composing {
+                    return LauncherKeyOutcome::PassThrough;
+                }
+            }
         }
         let vk = wparam.0 as u16;
         if vk == VK_ESCAPE.0 {
@@ -932,7 +981,12 @@ impl Default for SpotlightState {
             edit_font_raw: 0,
             dark_brush_raw: 0,
             light_brush_raw: 0,
-            monitor: MonitorRect::default(),
+            monitor: MonitorRect {
+                left: 0,
+                top: 0,
+                width: LOGICAL_W,
+                height: BAR_H,
+            },
             dark: true,
             acrylic: false,
             scale: 1.,
@@ -948,29 +1002,27 @@ impl Default for SpotlightState {
 #[cfg(windows)]
 impl SpotlightState {
     fn hit_category_pill(&self, px: i32, py: i32) -> Option<SearchCategory> {
-        let s = self.scale.max(1.);
-        let lx = (px as f32 / s).round() as i32;
-        let ly = (py as f32 / s).round() as i32;
-        if !(14..=44).contains(&ly) {
+        let sc = |v: i32| (v as f32 * self.scale).round() as i32;
+        if !(sc(14)..sc(14) + sc(30)).contains(&py) {
             return None;
         }
-        for (idx, cat) in SearchCategory::ALL.iter().enumerate() {
-            let (l, r) = category_pill_x(idx);
-            if lx >= l && lx <= r {
-                return Some(*cat);
-            }
-        }
-        None
+        SearchCategory::ALL
+            .into_iter()
+            .enumerate()
+            .find_map(|(idx, cat)| {
+                let (l, r) = category_pill_x(idx);
+                (sc(l)..sc(l) + sc(r - l)).contains(&px).then_some(cat)
+            })
     }
     fn hit_result_row(&self, px: i32, py: i32) -> Option<usize> {
-        let s = self.scale.max(1.);
-        let lx = (px as f32 / s).round() as i32;
-        let ly = (py as f32 / s).round() as i32;
-        if lx < 10 || lx > LOGICAL_W - 10 || ly < BAR_H + LIST_PAD_TOP {
+        let sc = |v: i32| (v as f32 * self.scale).round() as i32;
+        if !(sc(10)..sc(10) + sc(LOGICAL_W) - sc(20)).contains(&px) {
             return None;
         }
-        let idx = ((ly - BAR_H - LIST_PAD_TOP) / ROW_H) as usize;
-        (idx < self.results.len().min(MAX_VISIBLE_ROWS)).then_some(idx)
+        (0..self.results.len().min(MAX_VISIBLE_ROWS)).find(|&idx| {
+            let top = sc(BAR_H + LIST_PAD_TOP + idx as i32 * ROW_H);
+            (top..top + sc(ROW_H - 4)).contains(&py)
+        })
     }
 }
 #[cfg(windows)]
@@ -1144,5 +1196,5 @@ fn spotlight_height_scales_cleanly_with_results() {
     );
     let (l0, r0) = category_pill_x(0);
     let (l3, r3) = category_pill_x(3);
-    assert!(l0 > 400 && r0 > l0 && r3 < LOGICAL_W);
+    assert!(l0 > 400 && r0 > l0 && l3 > r0 && r3 < LOGICAL_W);
 }

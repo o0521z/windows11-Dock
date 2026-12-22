@@ -418,6 +418,7 @@ enum TaskbarUiaTarget {
     Start,
     Search,
     PixPin,
+    #[cfg(test)]
     InputIndicator,
     NotificationCenter,
 }
@@ -432,12 +433,14 @@ impl TaskbarUiaTarget {
             Self::Search if matches!(id, "SearchButton" | "SearchBox") => 2,
             Self::PixPin if matches!(id, "" | "SystemTrayIcon")
                 && matches!(label.lines().next(), Some("pixpin" | "pixpin 截图" | "pixpin screenshot")) => 2,
+            #[cfg(test)]
             Self::InputIndicator if matches!(id,
                 "InputIndicator" | "SystemTray.InputIndicator" | "TrayInputIndicator") => 2,
             Self::NotificationCenter if matches!(id,
                 "ClockButton" | "NotificationCenterButton" | "SystemTray.ClockButton") => 2,
             Self::Start if id.is_empty() && matches!(label.as_str(), "开始" | "開始" | "start") => 1,
             Self::Search if id.is_empty() && matches!(label.as_str(), "搜索" | "搜尋" | "search") => 1,
+            #[cfg(test)]
             Self::InputIndicator if matches!(id, "" | "SystemTrayIcon")
                 && (label.contains("输入指示器")
                     || label.contains("輸入指示器")
@@ -471,15 +474,6 @@ fn shell_targets_reject_unrelated_tray_apps() {
     assert_eq!(Search.rank("", "搜索"), 1);
     assert_eq!(Search.rank("StartButton", "Search"), 0);
     assert_eq!(Start.rank("StartButton", ""), 2);
-}
-
-/// Invoke Explorer's own controls without sending input to the foreground application.
-#[cfg(windows)]
-fn invoke_shell_tray_button(
-    tray_hwnd: windows::Win32::Foundation::HWND,
-    target: TaskbarUiaTarget,
-) -> bool {
-    invoke_checked(tray_hwnd, target, || true)
 }
 
 #[cfg(windows)]
@@ -813,37 +807,6 @@ pub fn open_start_menu() {
     send_shell_chord_fast_or_uia(0, Some(TaskbarUiaTarget::Start));
 }
 
-/// Helper that invisibly wakes `Shell_TrayWnd` (at alpha=0, zero flash) and invokes a UIA target
-/// first (ideal for flyouts like `InputIndicator`), falling back to `Win + key_vk`.
-#[cfg(windows)]
-fn send_shell_chord_with_tray_wake(key_vk: u16, wait_ms: u64, uia_target: Option<TaskbarUiaTarget>) {
-    use std::time::Duration;
-    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-
-    let _lease = crate::taskbar::SHELL_WAKE.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let primary_tray = crate::taskbar::find_explorer_tray_wnd();
-        let _wake = primary_tray.map(|h| InvisibleTrayWake::acquire(h));
-        if _wake.as_ref().is_some_and(|w| w.was_hidden()) {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let mut invoked = false;
-        if let Some(tray_hwnd) = primary_tray {
-            if let Some(target) = uia_target {
-                invoked = invoke_shell_tray_button(tray_hwnd, target);
-            }
-            if !invoked {
-                let _ = SetForegroundWindow(tray_hwnd);
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
-        if !invoked {
-            send_win_chord(key_vk);
-        }
-        std::thread::sleep(Duration::from_millis(wait_ms));
-    }
-}
-
 /// Opens Windows 11 Search instantaneously via `Win + S` with zero-flash UIA fallback.
 pub fn open_windows_search() {
     #[cfg(windows)]
@@ -996,23 +959,10 @@ pub fn open_winx_menu() {
     send_shell_chord_fast_or_uia(b'X' as u16, None);
 }
 
-/// Opens Windows 11 native Input Method / Language Switcher flyout via UI Automation
-/// (`InputIndicator`) with `Win + Space` fallback (zero taskbar flash).
+/// Explicit Win+Space fallback. Do not change Explorer visibility for layout switching.
 pub fn open_input_method_switcher() {
     #[cfg(windows)]
-    {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-        SHELL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::thread::Builder::new()
-            .name("dock-shell-ime".into())
-            .spawn(|| {
-                send_shell_chord_with_tray_wake(
-                    VK_SPACE.0,
-                    80,
-                    Some(TaskbarUiaTarget::InputIndicator),
-                )
-            });
-    }
+    send_shell_chord_fast_or_uia(windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0, None);
 }
 
 /// Opens Windows 11 Calendar & Notification Center instantaneously via `Win + N` with UIA fallback.

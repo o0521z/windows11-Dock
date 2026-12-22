@@ -1,7 +1,7 @@
-# Windows 11 Dock v1.0.6 极简配置
+# Windows 11 Dock v1.3.0 极简配置
 # 配置文件位置：%APPDATA%\Windows11Dock\config.toml（右键 Dock -> 编辑配置文件）
 
-schema_version = 5
+schema_version = 6
 # 默认不预置无效的固定应用，可直接拖入 .exe / .lnk 到 Dock 固定，或右键运行中图标选择「固定到 Dock」
 pinned_apps = []
 
@@ -24,10 +24,10 @@ corner_radius = 18.0                 # 玻璃底座圆角半径
 
 [magnification]
 enabled = true
-max_scale = 1.55                     # 悬停最大放大倍率
-sigma = 88.0                         # 高斯影响半径
-spring_stiffness = 280.0             # 弹簧刚度
-spring_damping = 26.0                # 弹簧阻尼
+max_scale = 1.18                     # 悬停最大放大倍率
+sigma = 68.0                         # 高斯影响半径
+spring_stiffness = 340.0             # 弹簧刚度
+spring_damping = 40.0                # 弹簧阻尼
 
 [appearance]
 theme = "glass_dark"                 # glass_dark | glass_light | monolith_dark | monolith_light

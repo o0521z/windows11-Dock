@@ -45,6 +45,8 @@ impl DockTooltipPopup {
                     let state = Rc::from_raw(ptr);
 
                     match msg {
+                        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+                        WM_CLOSE => return LRESULT(0),
                         WM_ERASEBKGND => return LRESULT(1),
                         WM_PAINT => {
                             let mut ps = PAINTSTRUCT::default();
@@ -54,15 +56,15 @@ impl DockTooltipPopup {
                             let st = state.borrow().clone();
                             let pw = rc.right.saturating_sub(rc.left);
                             let ph = rc.bottom.saturating_sub(rc.top);
-                            if !(1..=4096).contains(&pw)
-                                || !(1..=4096).contains(&ph)
+                            if !(1..=1280).contains(&pw)
+                                || !(1..=1280).contains(&ph)
                                 || hdc.is_invalid()
                             {
                                 let _ = EndPaint(hwnd, &ps);
                                 return LRESULT(0);
                             }
 
-                            let scale = st.scale.clamp(1.0, 4.0);
+                            let scale = st.scale.clamp(1.0, 5.0);
                             let sc = |v: i32| ((v as f32) * scale).round() as i32;
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.is_invalid() {
@@ -221,7 +223,11 @@ impl DockTooltipPopup {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_LAYERED,
                 class_name,
                 w!("Windows11DockDockTooltipPopup"),
                 WS_POPUP,
@@ -236,6 +242,11 @@ impl DockTooltipPopup {
             )
             .map_err(|e| Win32Error::Api(format!("CreateWindowExW DockTooltipPopup: {e}")))?;
 
+            // A layered transparent window also passes input to other processes.
+            if SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_err() {
+                let _ = DestroyWindow(hwnd);
+                return Err(Win32Error::Api("tooltip click-through unavailable".into()));
+            }
             let state = Rc::new(RefCell::new(TooltipState::default()));
             let raw = Rc::into_raw(Rc::clone(&state));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -320,14 +331,10 @@ impl DockTooltipPopup {
         #[cfg(windows)]
         unsafe {
             use std::ffi::c_void;
-            use windows::{
-                core::{w, PCWSTR},
-                Win32::{
-                    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-                    Graphics::{Dwm::*, Gdi::*},
-                    System::LibraryLoader::GetModuleHandleW,
-                    UI::WindowsAndMessaging::*,
-                },
+            use windows::Win32::{
+                Foundation::HWND,
+                Graphics::{Dwm::*, Gdi::InvalidateRect},
+                UI::WindowsAndMessaging::*,
             };
 
             let logical_w = (text
@@ -339,7 +346,7 @@ impl DockTooltipPopup {
             let logical_h = 26.;
 
             let hwnd = HWND(self.hwnd as *mut _);
-            let scale = crate::tray_popup::monitor_scale(anchor_x, anchor_y).min(4.);
+            let scale = crate::tray_popup::monitor_scale(anchor_x, anchor_y);
             let sc = |v: f32| (v * scale).round() as i32;
             let (left, w) =
                 crate::tray_popup::axis(monitor.left, monitor.width, anchor_x, sc(logical_w), true);

@@ -194,7 +194,7 @@ pub struct DockConfig {
 }
 
 impl DockConfig {
-    pub const CURRENT_SCHEMA_VERSION: u32= 6;
+    pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 }
 
 impl Default for DockConfig {
@@ -249,10 +249,8 @@ impl DockConfig {
             if prev_version < 6 {
                 // Migrate legacy bouncy factory defaults while preserving custom values.
                 let m = &cfg.magnification;
-                if (m.max_scale - 1.55).abs() < 0.01
-                    && (m.sigma - 88.0).abs() < 0.5
-                    && (m.spring_stiffness - 280.0).abs() < 0.5
-                    && (m.spring_damping - 26.0).abs() < 0.5
+                if (m.max_scale, m.sigma, m.spring_stiffness, m.spring_damping)
+                    == (1.55, 88.0, 280.0, 26.0)
                 {
                     let enabled = m.enabled;
                     cfg.magnification = MagnificationConfig {
@@ -303,7 +301,9 @@ mod tests {
     #[test]
     fn migrates_unversioned_config_once_and_keeps_manual_pins() {
         let path = std::env::temp_dir().join(format!("dock-{}-migration.toml", std::process::id()));
-        fs::write(&path, r#"
+        fs::write(
+            &path,
+            r#"
             [dock]
             reserve_work_area = true
             [widgets]
@@ -313,29 +313,47 @@ mod tests {
             id = "pin:editor"
             name = "Editor"
             executable = "editor.exe"
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let mut cfg = DockConfig::load_from_path(&path).unwrap();
         assert!(!cfg.dock.reserve_work_area);
         assert_eq!(cfg.widgets.left, ["start", "search"]);
         assert_eq!(cfg.widgets.right, ["tray", "pixpin", "ime", "clock"]);
         assert_eq!(cfg.pinned_apps[0].id, "pin:editor");
         assert!(!cfg.dock.only_show_minimized);
-        assert!(fs::read_to_string(&path).unwrap().contains("schema_version= 6"));
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("schema_version = 6"));
         cfg.dock.reserve_work_area = true;
         cfg.save_to_path(&path).unwrap();
-        assert!(DockConfig::load_from_path(&path).unwrap().dock.reserve_work_area);
+        assert!(
+            DockConfig::load_from_path(&path)
+                .unwrap()
+                .dock
+                .reserve_work_area
+        );
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn schema_three_migrates_once_and_respects_later_opt_in() {
         let path = std::env::temp_dir().join(format!("dock-{}-v3.toml", std::process::id()));
-        fs::write(&path, "schema_version = 3\n[dock]\nonly_show_minimized = true").unwrap();
+        fs::write(
+            &path,
+            "schema_version = 3\n[dock]\nonly_show_minimized = true",
+        )
+        .unwrap();
         let mut cfg = DockConfig::load_from_path(&path).unwrap();
         assert!(!cfg.dock.only_show_minimized);
         cfg.dock.only_show_minimized = true;
         cfg.save_to_path(&path).unwrap();
-        assert!(DockConfig::load_from_path(&path).unwrap().dock.only_show_minimized);
+        assert!(
+            DockConfig::load_from_path(&path)
+                .unwrap()
+                .dock
+                .only_show_minimized
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -343,15 +361,51 @@ mod tests {
     fn schema_four_expands_only_the_default_right_side_once() {
         let path = std::env::temp_dir().join(format!("dock-{}-v4.toml", std::process::id()));
         for right in [vec!["tray"], vec!["clock", "volume"], vec![]] {
-            fs::write(&path, format!("schema_version = 4\n[widgets]\nleft = ['media']\nright = {right:?}")).unwrap();
+            fs::write(
+                &path,
+                format!("schema_version = 4\n[widgets]\nleft = ['media']\nright = {right:?}"),
+            )
+            .unwrap();
             let mut cfg = DockConfig::load_from_path(&path).unwrap();
             assert_eq!(cfg.widgets.left, ["media"]);
-            assert_eq!(cfg.widgets.right, if right == ["tray"] {
-                vec!["tray", "pixpin", "ime", "clock"]
-            } else { right });
+            assert_eq!(
+                cfg.widgets.right,
+                if right == ["tray"] {
+                    vec!["tray", "pixpin", "ime", "clock"]
+                } else {
+                    right
+                }
+            );
             cfg.widgets.right = vec!["tray".into()];
             cfg.save_to_path(&path).unwrap();
-            assert_eq!(DockConfig::load_from_path(&path).unwrap().widgets.right, ["tray"]);
+            assert_eq!(
+                DockConfig::load_from_path(&path).unwrap().widgets.right,
+                ["tray"]
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_five_migrates_only_factory_settings() {
+        let path = std::env::temp_dir().join(format!("dock-{}-v5.toml", std::process::id()));
+        for (input, expected) in [(1.55, 1.18), (1.551, 1.551)] {
+            fs::write(&path, format!("schema_version = 5\n[magnification]\nenabled=false\nmax_scale={input}\nsigma=88.0\nspring_stiffness=280.0\nspring_damping=26.0")).unwrap();
+            let m = DockConfig::load_from_path(&path).unwrap().magnification;
+            assert!(!m.enabled);
+            assert_eq!(m.max_scale, expected);
+            let saved = DockConfig::load_from_path(&path).unwrap();
+            assert_eq!(saved.schema_version, 6);
+            assert_eq!(saved.magnification.max_scale, expected);
+            let params = (m.sigma, m.spring_stiffness, m.spring_damping);
+            assert_eq!(
+                params,
+                if expected == 1.18 {
+                    (68., 340., 40.)
+                } else {
+                    (88., 280., 26.)
+                }
+            );
         }
         fs::remove_file(path).unwrap();
     }

@@ -25,10 +25,14 @@ impl Spring1D {
     /// Advances the spring by `dt` seconds. Returns `true` if still animating.
     pub fn step(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
         let clamped_dt = dt.clamp(0.0, 0.05);
-        let displacement = self.value - self.target;
-        let force = -stiffness * displacement - damping * self.velocity;
-        self.velocity += force * clamped_dt;
-        self.value += self.velocity * clamped_dt;
+        // Substep slow frames so damping cannot reverse the velocity every frame.
+        let steps = (clamped_dt * 120.0).ceil().max(1.0) as usize;
+        let step = clamped_dt / steps as f32;
+        for _ in 0..steps {
+            let force = stiffness * (self.target - self.value) - damping * self.velocity;
+            self.velocity += force * step;
+            self.value += self.velocity * step;
+        }
 
         if self.is_settled() {
             self.value = self.target;
@@ -132,13 +136,19 @@ impl MagnificationEngine {
 
     /// Sets vertical hide progress (`0.0` = fully visible, `1.0` = fully hidden off-edge).
     pub fn set_hidden_progress(&mut self, hidden: bool) {
-        self.visibility_slide.set_target(if hidden { 1.0 } else { 0.0 });
+        self.visibility_slide
+            .set_target(if hidden { 1.0 } else { 0.0 });
     }
 
     /// Returns true while any app icon is magnified above resting scale or bouncing.
     pub fn has_active_icon_motion(&self) -> bool {
-        self.scales.iter().any(|s| (s.value - 1.0).abs() > 0.004 || s.velocity.abs() > 0.01)
-            || self.bounces.iter().any(|b| b.value.abs() > 0.3 || b.velocity.abs() > 0.01)
+        self.scales
+            .iter()
+            .any(|s| (s.value - 1.0).abs() > 0.004 || s.velocity.abs() > 0.01)
+            || self
+                .bounces
+                .iter()
+                .any(|b| b.value.abs() > 0.3 || b.velocity.abs() > 0.01)
     }
 
     pub fn step(
@@ -213,7 +223,8 @@ impl MagnificationEngine {
         let left_w = zone_widgets_width(left_widgets, spacing);
         let right_w = zone_widgets_width(right_widgets, spacing);
         let has_left_div = !left_widgets.is_empty() && item_count > 0;
-        let has_right_div = !right_widgets.is_empty() && (item_count > 0 || !left_widgets.is_empty());
+        let has_right_div =
+            !right_widgets.is_empty() && (item_count > 0 || !left_widgets.is_empty());
 
         let left_div_w = if has_left_div { div_gap } else { 0.0 };
         let right_div_w = if has_right_div { div_gap } else { 0.0 };
@@ -438,9 +449,10 @@ impl MagnificationEngine {
     }
 
     pub fn hit_test_widget(frame: &DockLayoutFrame, x: f32, y: f32) -> Option<&WidgetLayout> {
-        frame.widgets.iter().find(|w| {
-            x >= w.left && x <= w.left + w.width && y >= w.top && y <= w.top + w.height
-        })
+        frame
+            .widgets
+            .iter()
+            .find(|w| x >= w.left && x <= w.left + w.width && y >= w.top && y <= w.top + w.height)
     }
 
     pub fn nearest_slot_index(
@@ -498,7 +510,10 @@ mod tests {
             frame = engine.step(5, Some(960.0), 1920.0, 140.0, 0.016, &dock_cfg, &mag_cfg);
         }
 
-        assert!(!frame.is_animating, "springs should settle to allow 0% idle CPU");
+        assert!(
+            !frame.is_animating,
+            "springs should settle to allow 0% idle CPU"
+        );
         assert!(frame.items[2].scale > frame.items[1].scale);
         assert!(frame.items[1].scale > frame.items[0].scale);
         assert!((frame.items[2].scale - mag_cfg.max_scale).abs() < 0.05);
@@ -516,11 +531,24 @@ mod tests {
     fn wake_hit_is_centered_at_bottom_even_when_dock_slides_away() {
         let mut engine = MagnificationEngine::new(0);
         engine.set_hidden_progress(true);
-        let frame = engine.step(0, None, 1920.0, 164.0, 0.016,
-            &DockSettings::default(), &MagnificationConfig::default());
-        assert!(MagnificationEngine::hit_test_wake_pill(&frame, 960.0, 163.0));
-        assert!(!MagnificationEngine::hit_test_wake_pill(&frame, 960.0, 141.0));
-        assert!(!MagnificationEngine::hit_test_wake_pill(&frame, 877.0, 163.0));
+        let frame = engine.step(
+            0,
+            None,
+            1920.0,
+            164.0,
+            0.016,
+            &DockSettings::default(),
+            &MagnificationConfig::default(),
+        );
+        assert!(MagnificationEngine::hit_test_wake_pill(
+            &frame, 960.0, 163.0
+        ));
+        assert!(!MagnificationEngine::hit_test_wake_pill(
+            &frame, 960.0, 141.0
+        ));
+        assert!(!MagnificationEngine::hit_test_wake_pill(
+            &frame, 877.0, 163.0
+        ));
     }
 
     #[test]
@@ -557,15 +585,7 @@ mod tests {
             badge_count: None,
         }];
         let frame = engine.step_three_zone(
-            &left,
-            2,
-            &right,
-            None,
-            1400.0,
-            160.0,
-            0.016,
-            &dock_cfg,
-            &mag_cfg,
+            &left, 2, &right, None, 1400.0, 160.0, 0.016, &dock_cfg, &mag_cfg,
         );
         assert!(frame.left_divider_x.is_some());
         assert!(frame.right_divider_x.is_some());
@@ -588,11 +608,45 @@ mod tests {
 
 #[test]
 fn drag_slots_are_bounded_even_with_an_old_frame() {
-    let frame = MagnificationEngine::new(4).step(4, None, 800.0, 164.0, 0.01,
-        &DockSettings::default(), &MagnificationConfig::default());
+    let frame = MagnificationEngine::new(4).step(
+        4,
+        None,
+        800.0,
+        164.0,
+        0.01,
+        &DockSettings::default(),
+        &MagnificationConfig::default(),
+    );
     let nearest = |x, a, b| MagnificationEngine::nearest_slot_in_range(&frame, x, a, b);
     assert_eq!(nearest(-100.0, 2, 8), Some(2));
     assert_eq!(nearest(900.0, 0, 2), Some(1));
     assert_eq!(nearest(1.0, 4, 8), None);
     assert_eq!(nearest(f32::NAN, 0, 1), None);
+}
+
+#[test]
+fn magnetic_motion_settles_without_overshoot_on_slow_frames() {
+    let mut spring = Spring1D::new(1.0);
+    spring.set_target(1.18);
+    for _ in 0..60 {
+        let before = spring.value;
+        spring.step(0.05, 340., 40.);
+        assert!((before..=1.18).contains(&spring.value));
+    }
+    assert!(spring.is_settled());
+    let mut engine = MagnificationEngine::new(1);
+    engine.trigger_bounce(0);
+    for _ in 0..60 {
+        engine.step(
+            1,
+            None,
+            180.,
+            66.,
+            0.05,
+            &DockSettings::default(),
+            &MagnificationConfig::default(),
+        );
+        assert!((-2.0..=0.0).contains(&engine.bounces[0].value));
+    }
+    assert!(!engine.has_active_icon_motion());
 }
