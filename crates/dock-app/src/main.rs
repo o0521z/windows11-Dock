@@ -19,6 +19,7 @@ use dock_render::{create_renderer, FrameExtras};
 use dock_widgets::create_widget;
 use dock_win32::appbar::AppBarReservation;
 use dock_win32::backdrop::DockBackdropWindow;
+use dock_win32::clock_popup::ClockCalendarPopup;
 use dock_win32::events::WinEventWatcher;
 use dock_win32::icons::{extract_app_icon, extract_window_icon};
 use dock_win32::launcher::QuickSearchPopup;
@@ -123,6 +124,13 @@ fn main() {
         Ok(d) => Some(d),
         Err(err) => {
             warn!(%err, "failed to create built-in system tray drawer popup");
+            None
+        }
+    };
+    let mut clock_popup = match ClockCalendarPopup::new() {
+        Ok(c) => Some(c),
+        Err(err) => {
+            warn!(%err, "failed to create built-in clock & calendar popup");
             None
         }
     };
@@ -247,6 +255,7 @@ fn main() {
         &watcher,
         &tray_host,
         &mut tray_drawer,
+        &mut clock_popup,
         &mut preview,
         &mut launcher,
         &mut appbar,
@@ -264,6 +273,7 @@ fn main() {
         initial_frame,
         &config_path,
     );
+    drop(clock_popup);
     drop(tray_drawer);
     drop(tray_host);
     drop(appbar);
@@ -529,6 +539,7 @@ fn run_event_loop(
     watcher: &WinEventWatcher,
     tray_host: &Option<SystemTrayHost>,
     tray_drawer: &mut Option<TrayDrawerPopup>,
+    clock_popup: &mut Option<ClockCalendarPopup>,
     preview: &mut Option<DwmThumbnailPreview>,
     launcher: &mut Option<QuickSearchPopup>,
     appbar: &mut Option<AppBarReservation>,
@@ -825,9 +836,10 @@ fn run_event_loop(
                                         w.on_click(),
                                         anchor,
                                         window.current_monitor_rect(),
-                                        state.config.appearance.theme.is_dark(),
+                                        state,
                                         tray_host,
                                         tray_drawer,
+                                        clock_popup,
                                     );
                                     needs_redraw = true;
                                     break;
@@ -886,9 +898,10 @@ fn run_event_loop(
                                         w.on_scroll(delta),
                                         anchor,
                                         window.current_monitor_rect(),
-                                        state.config.appearance.theme.is_dark(),
+                                        state,
                                         tray_host,
                                         tray_drawer,
+                                        clock_popup,
                                     );
                                     needs_redraw = true;
                                     break;
@@ -911,6 +924,7 @@ fn run_event_loop(
                     }
                     WindowUiEvent::ToggleDockHotkey => {
                         if let Some(d) = tray_drawer.as_mut() { d.hide(); }
+                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
                         if state.apply(DockEvent::ToggleManualHide) {
                             physics.set_hidden_progress(state.is_hidden());
                             if state.is_hidden() {
@@ -922,6 +936,8 @@ fn run_event_loop(
                         }
                     }
                     WindowUiEvent::QuickSearchHotkey => {
+                        if let Some(d) = tray_drawer.as_mut() { d.hide(); }
+                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
                         if let Some(l) = launcher.as_mut() {
                             if l.is_visible() {
                                 l.hide();
@@ -947,6 +963,12 @@ fn run_event_loop(
                         preview_visible = false;
                         if let Some(p) = preview.as_mut() {
                             p.hide();
+                        }
+                        if let Some(d) = tray_drawer.as_mut() {
+                            d.hide();
+                        }
+                        if let Some(c) = clock_popup.as_mut() {
+                            c.hide();
                         }
                         // Clear hover tooltips and repaint once before the blocking Win32 popup menu
                         // so no black tooltip pill lingers behind the menu.
@@ -1264,6 +1286,7 @@ fn run_event_loop(
                 if state.config.dock.multi_monitor_mode == MultiMonitorMode::FollowCursor
                     && state.pointer_pos.is_none() && state.drag.is_none()
                     && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
+                    && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
                 {
                     if let Some(mon) = monitor_at_cursor() {
                         let previous_size = (window.width,window.height);
@@ -1356,6 +1379,7 @@ fn run_event_loop(
             let valid_preview = !state.is_hidden() && state.drag.is_none()
                 && !launcher.as_ref().is_some_and(|l| l.is_visible())
                 && !tray_drawer.as_ref().is_some_and(|d| d.is_visible())
+                && !clock_popup.as_ref().is_some_and(|c| c.is_visible())
                 && state.hover_preview.as_ref().is_some_and(|hp| {
                     state.hovered_item == Some(hp.item_index)
                         && hp.windows.first().is_some_and(|w| {
@@ -1404,6 +1428,7 @@ fn run_event_loop(
                     if let Some(p) = preview.as_mut() { p.hide(); }
                     if state.manually_hidden {
                         if let Some(d) = tray_drawer.as_mut() { d.hide(); }
+                        if let Some(c) = clock_popup.as_mut() { c.hide(); }
                     }
                     if let Err(err) = renderer.resize(window.width as u32, window.height as u32) {
                         warn!(%err, "failed to resize swapchain for compact dock bounds");
@@ -1473,6 +1498,7 @@ fn run_event_loop(
             watcher,
             tray_host,
             tray_drawer,
+            clock_popup,
             preview,
             launcher,
             appbar,
@@ -1499,46 +1525,81 @@ fn execute_widget_action(
     action: dock_core::WidgetAction,
     anchor_screen: (i32, i32),
     monitor: dock_win32::MonitorRect,
-    dark: bool,
+    state: &DockState,
     tray_host: &Option<SystemTrayHost>,
     tray_drawer: &mut Option<TrayDrawerPopup>,
+    clock_popup: &mut Option<ClockCalendarPopup>,
 ) {
     use dock_core::WidgetAction;
+    use dock_win32::clock_popup::NotificationSummary;
     use dock_win32::launch_or_activate;
     use dock_win32::sysinfo::{
         open_input_method_switcher, open_notification_center, open_start_menu, open_windows_search,
         send_media_key, trigger_pixpin_screenshot, MediaKey,
     };
 
-    use dock_win32::systray::{dispatch_tray_click, TrayClickKind};
+    use dock_win32::systray::process_exe_path;
+
+    let dark = state.config.appearance.theme.is_dark();
 
     match action {
         WidgetAction::OpenStartMenu => open_start_menu(),
         WidgetAction::OpenWindowsSearch => open_windows_search(),
         WidgetAction::ToggleTrayOverflow => {
+            if let Some(c) = clock_popup.as_mut() {
+                c.hide();
+            }
             if let (Some(host), Some(drawer)) = (tray_host.as_ref(), tray_drawer.as_mut()) {
                 let entries = host.snapshot_icons();
-                if entries.is_empty() && !drawer.is_visible() { host.refresh(); }
+                if entries.is_empty() && !drawer.is_visible() {
+                    host.refresh();
+                }
                 drawer.toggle(entries, anchor_screen.0, anchor_screen.1, monitor, dark);
             } else {
                 warn!("built-in tray unavailable");
             }
         }
         WidgetAction::TriggerPixPinScreenshot => {
-            if let Some(host) = tray_host.as_ref() {
-                if let Some(pixpin) = host.find_by_name("pixpin") {
-                    if dispatch_tray_click(
-                        &pixpin,
-                        TrayClickKind::LeftClick,
-                        anchor_screen.0,
-                        anchor_screen.1,
-                    ) { return; }
-                }
+            if let Some(d) = tray_drawer.as_mut() {
+                d.hide();
             }
-            trigger_pixpin_screenshot();
+            if let Some(c) = clock_popup.as_mut() {
+                c.hide();
+            }
+            let exact_exe = tray_host
+                .as_ref()
+                .and_then(|host| host.find_by_name("pixpin"))
+                .and_then(|entry| process_exe_path(entry.owner_pid));
+            trigger_pixpin_screenshot(exact_exe);
         }
         WidgetAction::OpenInputMethodSwitcher => open_input_method_switcher(),
-        WidgetAction::OpenNotificationCenter => open_notification_center(),
+        WidgetAction::OpenNotificationCenter => {
+            if let Some(d) = tray_drawer.as_mut() {
+                d.hide();
+            }
+            if let Some(popup) = clock_popup.as_mut() {
+                let notifications: Vec<NotificationSummary> = state
+                    .items
+                    .iter()
+                    .filter(|item| item.unread_badge > 0)
+                    .map(|item| NotificationSummary {
+                        app_name: item.name.clone(),
+                        count: item.unread_badge,
+                        hwnd: item.windows.first().map(|w| w.hwnd).unwrap_or(0),
+                        executable: item.executable.clone(),
+                    })
+                    .collect();
+                popup.toggle(
+                    notifications,
+                    anchor_screen.0,
+                    anchor_screen.1,
+                    monitor,
+                    dark,
+                );
+            } else {
+                open_notification_center();
+            }
+        }
         WidgetAction::MediaPlayPause => send_media_key(MediaKey::PlayPause),
         WidgetAction::VolumeMuteToggle => send_media_key(MediaKey::VolumeMute),
         WidgetAction::VolumeStep { delta } => {

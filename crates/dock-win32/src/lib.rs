@@ -6,6 +6,7 @@
 
 pub mod appbar;
 pub mod backdrop;
+pub mod clock_popup;
 pub mod events;
 pub mod fullscreen;
 pub mod icons;

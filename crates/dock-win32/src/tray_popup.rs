@@ -33,9 +33,9 @@ impl TrayDrawerPopup {
                 DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             };
             use windows::Win32::Graphics::Gdi::{
-                BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
+                BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
                 DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
-                SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+                SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
                 DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
                 DT_SINGLELINE, DT_VCENTER, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
                 TRANSPARENT,
@@ -182,22 +182,30 @@ impl TrayDrawerPopup {
                             let _ = GetClientRect(hwnd, &mut rc);
                             let snapshot = state.borrow().clone();
                             let st = &snapshot;
-                            let (w, h) = st.logical;
-                            if !(1..=1024).contains(&w)
-                                || !(1..=4096).contains(&h)
+                            let (lw, lh) = st.logical;
+                            let pw = rc.right.saturating_sub(rc.left);
+                            let ph = rc.bottom.saturating_sub(rc.top);
+                            if !(1..=1024).contains(&lw)
+                                || !(1..=4096).contains(&lh)
+                                || !(1..=4096).contains(&pw)
+                                || !(1..=4096).contains(&ph)
                                 || hdc.is_invalid()
                             {
                                 let _ = EndPaint(hwnd, &ps);
                                 return LRESULT(0);
                             }
 
+                            // Render natively at true physical DPI pixels (1:1 BitBlt, zero StretchBlt blur!).
+                            let scale = (pw as f32 / lw as f32).clamp(1.0, 4.0);
+                            let sc = |v: i32| ((v as f32) * scale).round() as i32;
+
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.is_invalid() {
                                 let bmi = BITMAPINFO {
                                     bmiHeader: BITMAPINFOHEADER {
                                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                        biWidth: w,
-                                        biHeight: -h,
+                                        biWidth: pw,
+                                        biHeight: -ph,
                                         biPlanes: 1,
                                         biBitCount: 32,
                                         biCompression: BI_RGB.0,
@@ -219,17 +227,23 @@ impl TrayDrawerPopup {
                                         std::ptr::write_bytes(
                                             bits as *mut u8,
                                             0,
-                                            (w * h * 4) as usize,
+                                            (pw as usize) * (ph as usize) * 4,
                                         );
                                         let pixels = std::slice::from_raw_parts_mut(
                                             bits as *mut u8,
-                                            (w as usize) * (h as usize) * 4,
+                                            (pw as usize) * (ph as usize) * 4,
                                         );
-                                        paint_drawer_pixels(pixels, w as usize, h as usize, st);
+                                        paint_drawer_pixels(
+                                            pixels,
+                                            pw as usize,
+                                            ph as usize,
+                                            scale,
+                                            st,
+                                        );
 
-                                        // Draw crisp text labels (footer tooltip or empty prompt).
+                                        // Crisp Per-Monitor DPI ClearType font.
                                         let font = CreateFontW(
-                                            -13,
+                                            -sc(13).max(12),
                                             0,
                                             0,
                                             0,
@@ -257,10 +271,10 @@ impl TrayDrawerPopup {
                                             let mut msg_u16: Vec<u16> =
                                                 "暂无隐藏托盘应用".encode_utf16().collect();
                                             let mut text_rc = RECT {
-                                                left: 10,
-                                                top: 10,
-                                                right: w - 10,
-                                                bottom: h - 10,
+                                                left: sc(10),
+                                                top: sc(10),
+                                                right: pw - sc(10),
+                                                bottom: ph - sc(10),
                                             };
                                             let _ = DrawTextW(
                                                 mem_dc,
@@ -272,7 +286,6 @@ impl TrayDrawerPopup {
                                                     | DT_SINGLELINE,
                                             );
                                         } else {
-                                            // Draw fallback initials for any icon without a bitmap.
                                             for (idx, icon) in st.page().iter().enumerate() {
                                                 if icon.icon.is_none() {
                                                     let (cx, cy) = cell_origin(idx);
@@ -285,10 +298,10 @@ impl TrayDrawerPopup {
                                                     let mut u16s: Vec<u16> =
                                                         ch.encode_utf16().collect();
                                                     let mut cell_rc = RECT {
-                                                        left: cx,
-                                                        top: cy,
-                                                        right: cx + CELL_SIZE,
-                                                        bottom: cy + CELL_SIZE,
+                                                        left: sc(cx),
+                                                        top: sc(cy),
+                                                        right: sc(cx + CELL_SIZE),
+                                                        bottom: sc(cy + CELL_SIZE),
                                                     };
                                                     let _ = DrawTextW(
                                                         mem_dc,
@@ -298,7 +311,6 @@ impl TrayDrawerPopup {
                                                     );
                                                 }
                                             }
-                                            // Footer tooltip for hovered tray app.
                                             let footer = st
                                                 .hovered
                                                 .and_then(|i| st.page().get(i))
@@ -317,10 +329,10 @@ impl TrayDrawerPopup {
                                             let mut footer_u16: Vec<u16> =
                                                 footer.encode_utf16().collect();
                                             let mut footer_rc = RECT {
-                                                left: 10,
-                                                top: h - FOOTER_H,
-                                                right: w - 10,
-                                                bottom: h - 4,
+                                                left: sc(10),
+                                                top: ph - sc(FOOTER_H),
+                                                right: pw - sc(10),
+                                                bottom: ph - sc(4),
                                             };
                                             let _ = DrawTextW(
                                                 mem_dc,
@@ -336,14 +348,12 @@ impl TrayDrawerPopup {
 
                                         let _ = SelectObject(mem_dc, old_font);
                                         let _ = DeleteObject(HGDIOBJ(font.0));
-                                        // GDI text may clear alpha. Keep glyphs and icons opaque,
-                                        // and expose DWM only through the plain background.
                                         if st.acrylic
                                             && windows::Win32::Graphics::Gdi::GdiFlush().as_bool()
                                         {
                                             let data = std::slice::from_raw_parts_mut(
                                                 bits.cast::<u8>(),
-                                                (w * h * 4) as usize,
+                                                (pw as usize) * (ph as usize) * 4,
                                             );
                                             let bg = [data[0], data[1], data[2]];
                                             for pixel in data.chunks_exact_mut(4) {
@@ -357,17 +367,15 @@ impl TrayDrawerPopup {
                                                 }
                                             }
                                         }
-                                        let _ = StretchBlt(
+                                        let _ = BitBlt(
                                             hdc,
                                             0,
                                             0,
-                                            rc.right,
-                                            rc.bottom,
+                                            pw,
+                                            ph,
                                             Some(mem_dc),
                                             0,
                                             0,
-                                            w,
-                                            h,
                                             SRCCOPY,
                                         );
                                         let _ = SelectObject(mem_dc, old_bm);
@@ -773,27 +781,36 @@ unsafe fn client_to_screen(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i3
     (pt.x, pt.y)
 }
 
-/// Software-composites crisp rounded hover pills and premultiplied BGRA tray icons onto a 32-bit DIB.
+/// Software-composites crisp rounded hover pills and high-DPI bilinear/area-filtered BGRA icons
+/// natively at true physical pixels (`width × height`) so 4K/HiDPI displays are razor-sharp.
 #[cfg(windows)]
-fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, st: &DrawerState) {
+fn paint_drawer_pixels(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    scale: f32,
+    st: &DrawerState,
+) {
+    let sc = |v: i32| ((v as f32) * scale).round().max(1.0) as usize;
     let bg: [u8; 4] = if st.dark {
-        [0x24, 0x1E, 0x1C, 0xFF] // BGRA dark slate
+        [0x24, 0x1E, 0x1C, 0xFF]
     } else {
-        [0xFA, 0xF6, 0xF5, 0xFF] // BGRA light frost
+        [0xFA, 0xF6, 0xF5, 0xFF]
     };
     for px in buf.chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
     }
 
-    // Subtle divider line above footer tooltip.
-    if !st.icons.is_empty() && height > (FOOTER_H as usize + 2) {
-        let div_y = height - FOOTER_H as usize;
+    let footer_px = sc(FOOTER_H);
+    let pad_px = sc(10);
+    if !st.icons.is_empty() && height > footer_px + 2 {
+        let div_y = height - footer_px;
         let div_px: [u8; 4] = if st.dark {
             [0x3E, 0x39, 0x37, 0xFF]
         } else {
             [0xE2, 0xDD, 0xDA, 0xFF]
         };
-        for x in 10..width.saturating_sub(10) {
+        for x in pad_px..width.saturating_sub(pad_px) {
             let off = (div_y * width + x) * 4;
             if off + 4 <= buf.len() {
                 buf[off..off + 4].copy_from_slice(&div_px);
@@ -801,8 +818,14 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, st: &DrawerS
         }
     }
 
+    let cell_px = sc(CELL_SIZE);
+    let icon_px = sc(ICON_DRAW_SIZE);
+    let radius_px = sc(8);
+
     for (idx, entry) in st.page().iter().enumerate() {
         let (cx, cy) = cell_origin(idx);
+        let cx_px = ((cx as f32) * scale).round() as usize;
+        let cy_px = ((cy as f32) * scale).round() as usize;
         if st.hovered == Some(idx) {
             let hover_bg: [u8; 4] = if st.dark {
                 [0x42, 0x3B, 0x38, 0xFF]
@@ -810,30 +833,14 @@ fn paint_drawer_pixels(buf: &mut [u8], width: usize, height: usize, st: &DrawerS
                 [0xE8, 0xE3, 0xE0, 0xFF]
             };
             fill_rounded_rect(
-                buf,
-                width,
-                height,
-                cx as usize,
-                cy as usize,
-                CELL_SIZE as usize,
-                CELL_SIZE as usize,
-                8,
-                hover_bg,
+                buf, width, height, cx_px, cy_px, cell_px, cell_px, radius_px, hover_bg,
             );
         }
 
         if let Some(bmp) = &entry.icon {
-            let ix = cx + (CELL_SIZE - ICON_DRAW_SIZE) / 2;
-            let iy = cy + (CELL_SIZE - ICON_DRAW_SIZE) / 2;
-            blit_premul_scaled(
-                buf,
-                width,
-                height,
-                bmp,
-                ix as usize,
-                iy as usize,
-                ICON_DRAW_SIZE as usize,
-            );
+            let ix = cx_px + cell_px.saturating_sub(icon_px) / 2;
+            let iy = cy_px + cell_px.saturating_sub(icon_px) / 2;
+            blit_premul_scaled(buf, width, height, bmp, ix, iy, icon_px);
         }
     }
 }
@@ -887,6 +894,8 @@ fn fill_rounded_rect(
     }
 }
 
+/// Smooth 2D bilinear/area-filtered premultiplied BGRA blitter (eliminates nearest-neighbor
+/// pixelation on HiDPI / 4K displays).
 #[cfg(any(windows, test))]
 fn blit_premul_scaled(
     dst: &mut [u8],
@@ -906,27 +915,75 @@ fn blit_premul_scaled(
     {
         return;
     }
+
+    let src_px = &src.premultiplied_bgra;
+    let sample_bilinear = |fx: f32, fy: f32| -> [u32; 4] {
+        let cx = fx.clamp(0.0, (sw - 1) as f32);
+        let cy = fy.clamp(0.0, (sh - 1) as f32);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        let i00 = (y0 * sw + x0) * 4;
+        let i10 = (y0 * sw + x1) * 4;
+        let i01 = (y1 * sw + x0) * 4;
+        let i11 = (y1 * sw + x1) * 4;
+        let mut out = [0u32; 4];
+        for c in 0..4 {
+            let v = src_px[i00 + c] as f32 * w00
+                + src_px[i10 + c] as f32 * w10
+                + src_px[i01 + c] as f32 * w01
+                + src_px[i11 + c] as f32 * w11;
+            out[c] = v.round().clamp(0.0, 255.0) as u32;
+        }
+        out
+    };
+
+    let scale_x = sw as f32 / target_dim as f32;
+    let scale_y = sh as f32 / target_dim as f32;
+    let downsampling = scale_x > 1.25 || scale_y > 1.25;
+
     for py in 0..target_dim {
         let ty = dy + py;
         if ty >= dst_h {
             continue;
         }
-        let sy = (py * sh) / target_dim;
+        let fy_center = (py as f32 + 0.5) * scale_y - 0.5;
         for px in 0..target_dim {
             let tx = dx + px;
             if tx >= dst_w {
                 continue;
             }
-            let sx = (px * sw) / target_dim;
-            let soff = (sy * sw + sx) * 4;
             let doff = (ty * dst_w + tx) * 4;
-            if soff + 4 > src.premultiplied_bgra.len() || doff + 4 > dst.len() {
+            if doff + 4 > dst.len() {
                 continue;
             }
-            let sb = src.premultiplied_bgra[soff] as u32;
-            let sg = src.premultiplied_bgra[soff + 1] as u32;
-            let sr = src.premultiplied_bgra[soff + 2] as u32;
-            let sa = src.premultiplied_bgra[soff + 3] as u32;
+            let fx_center = (px as f32 + 0.5) * scale_x - 0.5;
+
+            let [sb, sg, sr, sa] = if downsampling {
+                // 2x2 supersampled box average over bilinear taps for razor-sharp downscaling.
+                let ox = scale_x * 0.25;
+                let oy = scale_y * 0.25;
+                let s0 = sample_bilinear(fx_center - ox, fy_center - oy);
+                let s1 = sample_bilinear(fx_center + ox, fy_center - oy);
+                let s2 = sample_bilinear(fx_center - ox, fy_center + oy);
+                let s3 = sample_bilinear(fx_center + ox, fy_center + oy);
+                [
+                    (s0[0] + s1[0] + s2[0] + s3[0] + 2) / 4,
+                    (s0[1] + s1[1] + s2[1] + s3[1] + 2) / 4,
+                    (s0[2] + s1[2] + s2[2] + s3[2] + 2) / 4,
+                    (s0[3] + s1[3] + s2[3] + s3[3] + 2) / 4,
+                ]
+            } else {
+                sample_bilinear(fx_center, fy_center)
+            };
+
             let inv_a = 255 - sa;
             dst[doff] = (sb + (dst[doff] as u32 * inv_a) / 255).min(255) as u8;
             dst[doff + 1] = (sg + (dst[doff + 1] as u32 * inv_a) / 255).min(255) as u8;

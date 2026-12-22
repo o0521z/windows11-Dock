@@ -346,7 +346,7 @@ impl SystemTrayHost {
                                             if (pkt.flags & NIF_ICON) != 0 && pkt.hicon_raw != 0 {
                                                 crate::icons::hicon_to_bitmap(
                                                     HICON(pkt.hicon_raw as *mut c_void),
-                                                    32,
+                                                    64,
                                                 )
                                             } else {
                                                 None
@@ -617,6 +617,45 @@ fn callback_args(version: u32, uid: u32, event: u32, x: i32, y: i32) -> (usize, 
         (pos as usize, ((event & 0xffff) | (uid << 16)) as isize)
     } else {
         (uid as usize, event as isize)
+    }
+}
+
+/// Resolves the full executable path of a running process ID (e.g. to invoke `PixPin.exe 截图`
+/// directly on the exact running binary without guessing install directories).
+pub fn process_exe_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        (!s.is_empty()).then_some(s)
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
