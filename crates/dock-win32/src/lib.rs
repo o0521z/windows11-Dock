@@ -311,13 +311,8 @@ fn activate_window_reliably(hwnd: windows::Win32::Foundation::HWND) -> bool {
             return true;
         }
 
-        // 2. Try the legacy window switch API.
-        SwitchToThisWindow(target, true);
-        if is_process_foreground(target, target_pid) {
-            return true;
-        }
-
-        // 3. Temporarily bridge input queues with current foreground and target threads.
+        // 2. Bridge input queues immediately. `SwitchToThisWindow` can wake the hidden
+        //    native taskbar, so it is reserved for the last-resort path below.
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.0.is_null() {
@@ -463,24 +458,40 @@ pub fn window_matches_process(raw: u64, expected_pid: u32) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn click_target(windows: &[(u64, bool)], foreground: u64) -> Option<(u64, bool)> {
-    if foreground != 0 && windows.contains(&(foreground, false)) {
-        return Some((foreground, true));
+fn click_target(
+    windows: &[(u64, u32, bool)],
+    foreground: u64,
+    foreground_pid: u32,
+) -> Option<(u64, bool)> {
+    if foreground != 0 {
+        if let Some(&(hwnd, _, minimized)) = windows.iter().find(|w| w.0 == foreground) {
+            if !minimized {
+                return Some((hwnd, true));
+            }
+        } else if foreground_pid != 0
+            && windows
+                .iter()
+                .any(|&(_, pid, minimized)| pid == foreground_pid && !minimized)
+        {
+            // Dialogs/popups owned by the same process should minimize with the app.
+            return Some((foreground, true));
+        }
     }
     windows
         .iter()
-        .find(|(_, minimized)| !minimized)
+        .find(|(_, _, minimized)| !minimized)
         .or_else(|| windows.first())
-        .map(|&(hwnd, _)| (hwnd, false))
+        .map(|&(hwnd, _, _)| (hwnd, false))
 }
 
 #[test]
 fn foreground_wins_over_first_window_and_minimized_windows_restore() {
-    let windows = [(1, true), (2, false), (3, false)];
-    assert_eq!(click_target(&windows, 3), Some((3, true)));
-    assert_eq!(click_target(&windows, 0), Some((2, false)));
-    assert_eq!(click_target(&windows[..1], 1), Some((1, false)));
-    assert_eq!(click_target(&[], 0), None);
+    let windows = [(1, 10, true), (2, 20, false), (3, 30, false)];
+    assert_eq!(click_target(&windows, 3, 30), Some((3, true)));
+    assert_eq!(click_target(&windows, 99, 30), Some((99, true)));
+    assert_eq!(click_target(&windows, 0, 0), Some((2, false)));
+    assert_eq!(click_target(&windows[..1], 1, 10), Some((1, false)));
+    assert_eq!(click_target(&[], 0, 0), None);
 }
 
 /// Dock icon click behavior:
@@ -493,7 +504,8 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
     {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE,
+            GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            ShowWindowAsync, SW_MINIMIZE,
         };
 
         if window_hwnds.is_empty() {
@@ -509,10 +521,20 @@ pub fn toggle_or_launch_app(executable: &str, window_hwnds: &[u64]) -> Result<()
                 .copied()
                 .filter_map(|raw| {
                     let h = HWND(raw as *mut _);
-                    (raw != 0 && IsWindowVisible(h).as_bool()).then(|| (raw, IsIconic(h).as_bool()))
+                    if raw == 0 || !IsWindowVisible(h).as_bool() {
+                        return None;
+                    }
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    Some((raw, pid, IsIconic(h).as_bool()))
                 })
                 .collect();
-            let (raw, minimize) = click_target(&windows, GetForegroundWindow().0 as u64)
+            let foreground = GetForegroundWindow();
+            let mut foreground_pid = 0u32;
+            if !foreground.0.is_null() {
+                GetWindowThreadProcessId(foreground, Some(&mut foreground_pid));
+            }
+            let (raw, minimize) = click_target(&windows, foreground.0 as u64, foreground_pid)
                 .ok_or_else(|| Win32Error::Api("application window closed".into()))?;
             let hwnd = HWND(raw as *mut _);
             if minimize {

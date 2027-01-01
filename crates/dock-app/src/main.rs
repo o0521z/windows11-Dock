@@ -702,6 +702,7 @@ fn run_event_loop(
         let mut last_slow_poll = Instant::now();
         let mut last_edge_poll = Instant::now();
         let mut pending_window_resync: Option<Instant> = None;
+        let mut pending_window_resync_late: Option<Instant> = None;
         let mut pending_wake = None;
         let mut pressed_icon = false;
         let mut pressed_widget = None;
@@ -774,7 +775,6 @@ fn run_event_loop(
                         | WindowUiEvent::ToggleDockHotkey
                 ) {
                     pending_wake = None;
-                    state.hovered_item = None;
                     state.hover_preview = None;
                     preview_due = None;
                     preview_visible = false;
@@ -1008,6 +1008,9 @@ fn run_event_loop(
                                 pending_window_resync =
                                     Some(pending_window_resync.unwrap_or(due).min(due));
                             }
+                            // Keep magnification on the clicked icon; do not reopen the preview.
+                            state.hovered_item = Some(idx);
+                            state.hover_preview = None;
                         } else if let Some(hit_w) =
                             MagnificationEngine::hit_test_widget(&last_frame, x, y)
                         {
@@ -1573,15 +1576,12 @@ fn run_event_loop(
                 if let Some(host) = tray_host.as_ref() {
                     host.ensure_topmost();
                 }
-                let open_windows = enumerate_user_windows();
-                if state.apply(DockEvent::WindowsSynced(open_windows)) {
-                    warm_icons(state, icons);
-                    needs_redraw = true;
-                }
-                // Schedule a follow-up sync 260ms later so Windows minimize animations finish
-                // and `IsIconic(hwnd)` reflects the final minimized state cleanly.
-                pending_window_resync
-                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(260));
+                // Defer the expensive EnumWindows/icon pass so a dock click is not blocked
+                // on the same frame as activation or minimize.
+                let soon = Instant::now() + Duration::from_millis(32);
+                pending_window_resync = Some(pending_window_resync.unwrap_or(soon).min(soon));
+                pending_window_resync_late =
+                    Some(Instant::now() + Duration::from_millis(260));
                 let maximized =
                     is_foreground_maximized(window.raw_hwnd, window.current_monitor_rect());
                 if state.apply(DockEvent::MaximizedChanged(maximized)) {
@@ -1640,8 +1640,15 @@ fn run_event_loop(
             let dt = (now - last_tick).as_secs_f32();
             last_tick = now;
 
-            if pending_window_resync.is_some_and(|due| now >= due) {
-                pending_window_resync = None;
+            if pending_window_resync.is_some_and(|due| now >= due)
+                || pending_window_resync_late.is_some_and(|due| now >= due)
+            {
+                if pending_window_resync.is_some_and(|due| now >= due) {
+                    pending_window_resync = None;
+                }
+                if pending_window_resync_late.is_some_and(|due| now >= due) {
+                    pending_window_resync_late = None;
+                }
                 let open_windows = enumerate_user_windows();
                 if state.apply(DockEvent::WindowsSynced(open_windows)) {
                     warm_icons(state, icons);
@@ -2346,7 +2353,8 @@ fn resolve_config_path() -> PathBuf {
 fn hide_with_watchdog() -> (Option<Child>, Option<TaskbarGuard>) {
     let pinned = !taskbar::is_native_taskbar_autohide();
     let areas = taskbar::snapshot_work_areas();
-    if let Some(child) = spawn_watchdog(pinned, &areas) {
+    let min_animate = taskbar::minimize_animation();
+    if let Some(child) = spawn_watchdog(pinned, &areas, min_animate) {
         (
             Some(child),
             Some(TaskbarGuard::hide_with_snapshot(pinned, areas)),
@@ -2366,7 +2374,11 @@ fn stop_watchdog(watchdog: &mut Option<Child>) {
     }
 }
 
-fn spawn_watchdog(restore_pinned: bool, areas: &[taskbar::WorkArea]) -> Option<Child> {
+fn spawn_watchdog(
+    restore_pinned: bool,
+    areas: &[taskbar::WorkArea],
+    restore_min_animate: Option<i32>,
+) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let watchdog_name = if cfg!(windows) {
         "dock-watchdog.exe"
@@ -2387,6 +2399,9 @@ fn spawn_watchdog(restore_pinned: bool, areas: &[taskbar::WorkArea]) -> Option<C
     }
     if restore_pinned {
         cmd.arg("--restore-pinned");
+    }
+    if let Some(value) = restore_min_animate {
+        cmd.arg("--restore-min-animate").arg(value.to_string());
     }
     match cmd.spawn() {
         Ok(child) => {

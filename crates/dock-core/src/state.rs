@@ -479,11 +479,40 @@ impl DockState {
             }
         }
         if let Some(index) = self.hovered_item {
-            let same = previous.get(index).zip(self.items.get(index)).is_some_and(|(old, new)| {
-                old.id == new.id && old.windows.first().map(|w| (w.hwnd, w.process_id))
-                    == new.windows.first().map(|w| (w.hwnd, w.process_id))
+            let followed = previous.get(index).and_then(|old| {
+                self.items
+                    .iter()
+                    .position(|item| item.id == old.id)
+                    .map(|new_index| (old, new_index))
             });
-            if !same {
+            if let Some((old, new_index)) = followed {
+                self.hovered_item = Some(new_index);
+                let preview_hwnd = self
+                    .hover_preview
+                    .as_ref()
+                    .and_then(|preview| preview.windows.first())
+                    .map(|window| (window.hwnd, window.process_id));
+                let preview_alive = preview_hwnd.is_some_and(|(hwnd, pid)| {
+                    self.items[new_index]
+                        .windows
+                        .iter()
+                        .any(|window| window.hwnd == hwnd && window.process_id == pid)
+                });
+                if preview_alive {
+                    if let Some(preview) = &mut self.hover_preview {
+                        preview.item_index = new_index;
+                        preview.windows = self.items[new_index].windows.clone();
+                    }
+                } else if old.windows.first().map(|w| (w.hwnd, w.process_id))
+                    != self.items[new_index]
+                        .windows
+                        .first()
+                        .map(|w| (w.hwnd, w.process_id))
+                {
+                    // Keep the icon hover/magnification, but drop a stale DWM preview.
+                    self.hover_preview = None;
+                }
+            } else {
                 self.hovered_item = None;
                 self.hover_preview = None;
             }
@@ -980,6 +1009,29 @@ mod tests {
         assert!(state.hover_preview.is_some());
         state.apply(DockEvent::WindowsSynced(vec![window(2)]));
         assert!(state.hover_preview.is_none());
-        assert!(state.hovered_item.is_none());
+        assert_eq!(state.hovered_item, Some(0));
+    }
+
+    #[test]
+    fn sync_keeps_hover_when_z_order_changes_the_first_window() {
+        let mut state = DockState::new(DockConfig::default());
+        let window = |hwnd, foreground| WindowInfo {
+            hwnd,
+            process_id: 42,
+            title: "Browser".into(),
+            executable_path: "browser.exe".into(),
+            is_foreground: foreground,
+            is_minimized: false,
+        };
+        state.apply(DockEvent::WindowsSynced(vec![window(1, true), window(2, false)]));
+        state.apply(DockEvent::HoveredItemChanged {
+            item_index: Some(0),
+            anchor_x: 1.0,
+            anchor_y: 2.0,
+        });
+        state.apply(DockEvent::WindowsSynced(vec![window(2, true), window(1, false)]));
+        assert_eq!(state.hovered_item, Some(0));
+        assert!(state.hover_preview.is_some());
+        assert_eq!(state.hover_preview.as_ref().unwrap().windows[0].hwnd, 2);
     }
 }
