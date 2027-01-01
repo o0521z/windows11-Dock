@@ -11,12 +11,14 @@ struct Args {
     areas: Vec<[i32; 8]>,
     pid: u32,
     restore_pinned: bool,
+    restore_min_animate: Option<i32>,
 }
 
 fn parse_args() -> Option<Args> {
     let mut areas = Vec::new();
     let mut pid = None;
     let mut restore_pinned = false;
+    let mut restore_min_animate = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--pid" {
@@ -29,12 +31,15 @@ fn parse_args() -> Option<Args> {
             areas.push(area);
         } else if arg == "--restore-pinned" {
             restore_pinned = true;
+        } else if arg == "--restore-min-animate" {
+            restore_min_animate = args.next()?.parse().ok();
         }
     }
     Some(Args {
         areas,
         pid: pid?,
         restore_pinned,
+        restore_min_animate,
     })
 }
 
@@ -63,12 +68,20 @@ fn main() {
         if args.restore_pinned && taskbar::is_native_taskbar_autohide() {
             taskbar::set_native_taskbar_autohide(false);
         }
+        if args.restore_min_animate == Some(1) {
+            taskbar::set_minimize_animation(true);
+        }
         taskbar::set_native_taskbar_visible(true);
         taskbar::restore_work_areas(&args.areas);
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (args.pid, args.restore_pinned, args.areas);
+        let _ = (
+            args.pid,
+            args.restore_pinned,
+            args.restore_min_animate,
+            args.areas,
+        );
     }
 }

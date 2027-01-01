@@ -6,12 +6,16 @@
 //!    `SHAppBarMessage(ABM_GETSTATE)`. If it was pinned, switch it to `ABS_AUTOHIDE`
 //!    **once** (never in a loop, preventing `explorer.exe` instability) so Windows stops
 //!    reserving the bottom ~48px band.
-//! 2. Hide `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` via `ShowWindow(SW_HIDE)`.
+//! 2. Conceal `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` with a fully transparent layered
+//!    style, then hide them via `ShowWindow(SW_HIDE)` so minimize/restore cannot flash the
+//!    original taskbar.
 //! 3. Expand every monitor's desktop work area to full screen via
 //!    `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` so maximized apps
 //!    truly fill 100% of the display with zero bottom gap.
-//! 4. On normal exit (`Drop`) or crash (`dock-watchdog --restore-pinned`), restore the
-//!    original taskbar state cleanly.
+//! 4. Disable native minimize/restore animations that otherwise travel to the hidden
+//!    taskbar rectangle.
+//! 5. On normal exit (`Drop`) or crash (`dock-watchdog`), restore the original taskbar,
+//!    layered opacity, work area, and animation state cleanly.
 
 use tracing::info;
 
@@ -72,6 +76,7 @@ pub struct TaskbarGuard {
     areas: Vec<WorkArea>,
     hidden: bool,
     restore_pinned: bool,
+    restore_min_animate: Option<i32>,
 }
 
 impl TaskbarGuard {
@@ -86,10 +91,15 @@ impl TaskbarGuard {
         }
         set_native_taskbar_visible(false);
         expand_work_area_to_fullscreen();
+        let restore_min_animate = minimize_animation();
+        if restore_min_animate == Some(1) {
+            set_minimize_animation(false);
+        }
         Self {
             areas,
             hidden: true,
             restore_pinned,
+            restore_min_animate,
         }
     }
 
@@ -100,10 +110,7 @@ impl TaskbarGuard {
         if !self.hidden {
             return false;
         }
-        let Ok(_lease) = SHELL_WAKE.try_lock() else {
-            return false;
-        };
-        let rehidden = enforce_native_taskbar_hidden();
+        let rehidden = rehide_native_taskbar();
         if rehidden {
             expand_work_area_to_fullscreen();
         }
@@ -119,6 +126,9 @@ impl TaskbarGuard {
             MANAGED.store(false, Ordering::Release);
             if self.restore_pinned {
                 set_native_taskbar_autohide(false);
+            }
+            if self.restore_min_animate == Some(1) {
+                set_minimize_animation(true);
             }
             set_native_taskbar_visible(true);
             restore_work_areas(&self.areas);
@@ -235,6 +245,17 @@ fn set_work_area(bounds: [i32; 4]) {
     let _ = bounds;
 }
 
+/// Re-hides a resurrected native taskbar unless an invisible tray-wake currently owns it.
+pub fn rehide_native_taskbar() -> bool {
+    if !MANAGED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(_lease) = SHELL_WAKE.try_lock() else {
+        return false;
+    };
+    enforce_native_taskbar_hidden()
+}
+
 /// Checks if any primary or secondary Windows 11 taskbar became visible and re-hides it.
 pub fn enforce_native_taskbar_hidden() -> bool {
     #[cfg(windows)]
@@ -247,6 +268,7 @@ pub fn enforce_native_taskbar_hidden() -> bool {
         let mut rehidden = false;
         if let Some(primary) = find_explorer_tray_wnd() {
             if IsWindowVisible(primary).as_bool() {
+                crate::sysinfo::conceal_tray_layer(primary);
                 let _ = ShowWindow(primary, SW_HIDE);
                 rehidden |= !IsWindowVisible(primary).as_bool();
             }
@@ -261,6 +283,7 @@ pub fn enforce_native_taskbar_hidden() -> bool {
                 break;
             }
             if IsWindowVisible(secondary).as_bool() {
+                crate::sysinfo::conceal_tray_layer(secondary);
                 let _ = ShowWindow(secondary, SW_HIDE);
                 rehidden |= !IsWindowVisible(secondary).as_bool();
             }
@@ -282,18 +305,26 @@ pub fn set_native_taskbar_visible(visible: bool) {
     #[cfg(windows)]
     unsafe {
         use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             FindWindowExW, ShowWindow, SW_HIDE, SW_SHOW,
         };
 
-        let cmd = if visible { SW_SHOW } else { SW_HIDE };
+        crate::sysinfo::set_tray_concealed(!visible);
+
+        let apply = |hwnd: HWND| {
+            if visible {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                // Also runs in dock-watchdog after a crash.
+                crate::sysinfo::restore_tray_layer(hwnd);
+            } else {
+                crate::sysinfo::conceal_tray_layer(hwnd);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        };
 
         if let Some(primary) = find_explorer_tray_wnd() {
-            if visible {
-                // Also runs in dock-watchdog after a crash.
-                crate::sysinfo::restore_tray_layer(primary);
-            }
-            let _ = ShowWindow(primary, cmd);
+            apply(primary);
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -304,8 +335,69 @@ pub fn set_native_taskbar_visible(visible: bool) {
             if !seen.insert(secondary.0) {
                 break;
             }
-            let _ = ShowWindow(secondary, cmd);
+            apply(secondary);
             cursor = Some(secondary);
         }
     }
+
+    #[cfg(not(windows))]
+    {
+        let _ = visible;
+    }
+}
+
+/// Returns `SPI_GETANIMATION.iMinAnimate` (`1` when minimize/restore animations are enabled).
+pub fn minimize_animation() -> Option<i32> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETANIMATION};
+        let mut info = AnimationInfo {
+            cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+            min_animate: 0,
+        };
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            info.cb_size,
+            Some((&mut info as *mut AnimationInfo).cast()),
+            Default::default(),
+        )
+        .ok()?;
+        Some(info.min_animate)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Enables or disables native minimize/restore window animations.
+pub fn set_minimize_animation(enabled: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETANIMATION,
+        };
+        let mut info = AnimationInfo {
+            cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+            min_animate: i32::from(enabled),
+        };
+        if let Err(err) = SystemParametersInfoW(
+            SPI_SETANIMATION,
+            info.cb_size,
+            Some((&mut info as *mut AnimationInfo).cast()),
+            SPIF_SENDCHANGE,
+        ) {
+            tracing::warn!(%err, enabled, "cannot update minimize animation state");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
+
+#[repr(C)]
+struct AnimationInfo {
+    cb_size: u32,
+    min_animate: i32,
 }

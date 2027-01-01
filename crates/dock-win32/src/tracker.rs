@@ -81,13 +81,19 @@ pub fn enumerate_user_windows() -> Vec<WindowInfo> {
             }
 
             let title_len = GetWindowTextLengthW(hwnd);
-            if title_len <= 0 {
+            // Minimized apps can briefly report an empty title; keep them on the dock.
+            if title_len <= 0 && !IsIconic(hwnd).as_bool() {
                 return BOOL(1);
             }
 
-            let mut title_buf = vec![0u16; (title_len as usize).min(32767) + 1];
-            let copied = (GetWindowTextW(hwnd, &mut title_buf).max(0) as usize).min(title_buf.len());
-            let title = String::from_utf16_lossy(&title_buf[..copied]);
+            let title = if title_len <= 0 {
+                String::new()
+            } else {
+                let mut title_buf = vec![0u16; (title_len as usize).min(32767) + 1];
+                let copied =
+                    (GetWindowTextW(hwnd, &mut title_buf).max(0) as usize).min(title_buf.len());
+                String::from_utf16_lossy(&title_buf[..copied])
+            };
 
             // Keep elevated/Administrator windows even if OpenProcess returns ACCESS_DENIED.
             let executable_path = collector.paths.entry(pid)

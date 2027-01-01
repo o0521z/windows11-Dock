@@ -23,7 +23,7 @@ impl WinEventWatcher {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
             use windows::Win32::UI::WindowsAndMessaging::{
-                EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
                 OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
             };
@@ -38,6 +38,8 @@ impl WinEventWatcher {
                 _event_time: u32,
             ) {
                 if id_object == OBJID_WINDOW.0 && id_child == 0 {
+                    // Hide a resurrected taskbar before the next composed frame.
+                    let _ = crate::taskbar::rehide_native_taskbar();
                     WINDOWS_DIRTY.store(true, Ordering::Release);
                 }
             }
@@ -46,7 +48,7 @@ impl WinEventWatcher {
             let ranges = [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
+                (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             ];
 
